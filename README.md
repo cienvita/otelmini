@@ -9,9 +9,17 @@ metrics and traces over OTLP/HTTP and OTLP/gRPC, keeps them in memory, and
 answers questions about them over a JSON API. It has no TLS, no
 authentication and no forwarding, so keep it on a development network.
 
+## Install
+
+Archives for Linux, macOS and Windows are on the
+[releases page](https://github.com/cienvita/otelmini/releases). Or build
+from source:
+
+    cargo install --git https://github.com/cienvita/otelmini
+
 ## Run
 
-    cargo run --release
+    otelmini
 
 | Port | Use |
 | --- | --- |
@@ -27,8 +35,7 @@ or on other hosts. `--help` lists the rest.
 
 With Docker, where the image binds `0.0.0.0`:
 
-    docker build -t otelmini .
-    docker run --rm -p 4317-4319:4317-4319 otelmini
+    docker run --rm -p 4317-4319:4317-4319 ghcr.io/cienvita/otelmini
 
 Add `--jsonl-dir <dir>` to also get `logs.jsonl`, `spans.jsonl`,
 `metrics.jsonl` and `rejected.jsonl`, one record per line, for grep and jq.
