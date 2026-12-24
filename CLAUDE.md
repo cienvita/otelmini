@@ -1,7 +1,8 @@
 # otelmini
 
-OTLP collector for development and tests. README.md describes the ports,
-the query API and the test hooks; keep it in step with the code.
+OTLP collector for development and tests. README.md is the quick start;
+docs/reference.md describes ingest, the query API and the test hooks.
+Keep both in step with the code.
 
 ## Build and test
 
