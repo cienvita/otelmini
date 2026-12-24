@@ -1,0 +1,12 @@
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --locked
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=build /src/target/release/otelmini /usr/local/bin/otelmini
+EXPOSE 4317 4318 4319
+# otelmini exits on SIGINT; without this `docker stop` waits for the kill.
+STOPSIGNAL SIGINT
+ENTRYPOINT ["/usr/local/bin/otelmini", "--bind", "0.0.0.0"]

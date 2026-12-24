@@ -49,3 +49,15 @@ jobs:
           go-version-file: sdk-checks/go/go.mod
           cache-dependency-path: sdk-checks/go/go.sum
       - run: python3 sdk-checks/run.py
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t otelmini .
+      - name: Start, check health, stop
+        run: |
+          docker run -d --name otelmini -p 4319:4319 otelmini
+          curl --fail --silent --retry 10 --retry-delay 1 --retry-all-errors http://127.0.0.1:4319/healthz
+          docker stop -t 5 otelmini
+          test "$(docker inspect -f '{{.State.ExitCode}}' otelmini)" = 0

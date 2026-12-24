@@ -25,6 +25,11 @@ or on other hosts. `--help` lists the rest.
     OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317   # gRPC
     OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # http/protobuf
 
+With Docker, where the image binds `0.0.0.0`:
+
+    docker build -t otelmini .
+    docker run --rm -p 4317-4319:4317-4319 otelmini
+
 Add `--jsonl-dir <dir>` to also get `logs.jsonl`, `spans.jsonl`,
 `metrics.jsonl` and `rejected.jsonl`, one record per line, for grep and jq.
 
