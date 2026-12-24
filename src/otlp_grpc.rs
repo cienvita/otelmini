@@ -36,11 +36,33 @@ struct Svc {
     app: Arc<App>,
 }
 
-fn sender<T>(req: &Request<T>) -> String {
-    req.extensions()
-        .get::<Peer>()
-        .map(Peer::sender)
-        .unwrap_or_else(|| "unknown".to_owned())
+impl Svc {
+    /// Splits a request into sender, message and message size, refusing a
+    /// message over `max_body_bytes`.
+    ///
+    /// tonic limits the decoded message only, which is the decompressed
+    /// limit. A gzip message is held to that limit alone, because its
+    /// size as sent is not visible here.
+    fn unpack<T: Message>(&self, request: Request<T>) -> Result<(String, T, usize), Status> {
+        let sender = request
+            .extensions()
+            .get::<Peer>()
+            .map(Peer::sender)
+            .unwrap_or_else(|| "unknown".to_owned());
+        let gzip = request
+            .metadata()
+            .get("grpc-encoding")
+            .is_some_and(|v| v.as_bytes() == b"gzip");
+        let req = request.into_inner();
+        let bytes = req.encoded_len();
+        let max = self.app.limits.max_body_bytes;
+        if !gzip && bytes > max {
+            return Err(Status::resource_exhausted(format!(
+                "message of {bytes} bytes is larger than {max} bytes"
+            )));
+        }
+        Ok((sender, req, bytes))
+    }
 }
 
 #[tonic::async_trait]
@@ -49,9 +71,7 @@ impl LogsService for Svc {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        let sender = sender(&request);
-        let req = request.into_inner();
-        let bytes = req.encoded_len();
+        let (sender, req, bytes) = self.unpack(request)?;
         Ok(Response::new(ingest::logs(&self.app, &sender, bytes, req)))
     }
 }
@@ -62,9 +82,7 @@ impl MetricsService for Svc {
         &self,
         request: Request<ExportMetricsServiceRequest>,
     ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
-        let sender = sender(&request);
-        let req = request.into_inner();
-        let bytes = req.encoded_len();
+        let (sender, req, bytes) = self.unpack(request)?;
         Ok(Response::new(ingest::metrics(
             &self.app, &sender, bytes, req,
         )))
@@ -77,9 +95,7 @@ impl TraceService for Svc {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        let sender = sender(&request);
-        let req = request.into_inner();
-        let bytes = req.encoded_len();
+        let (sender, req, bytes) = self.unpack(request)?;
         Ok(Response::new(ingest::traces(
             &self.app, &sender, bytes, req,
         )))
@@ -88,9 +104,10 @@ impl TraceService for Svc {
 
 /// Counts compressed requests, which only the request headers show.
 ///
-/// tonic answers a request it cannot decode, or one over the size limit,
-/// before the service is called. Such an answer carries its status in the
-/// response headers, which is where this counts and logs it.
+/// tonic answers a request it cannot decode, or one over the decompressed
+/// size limit, before the service is called, and the service refuses one
+/// over the body limit. Either answer carries its status in the response
+/// headers, which is where this counts and logs it.
 async fn account(
     State(app): State<Arc<App>>,
     Extension(peer): Extension<Peer>,

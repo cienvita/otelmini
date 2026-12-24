@@ -45,16 +45,23 @@ async fn connection(stream: TcpStream, peer: SocketAddr, router: Router) {
     }
 }
 
-async fn rebind(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    let mut last = None;
-    for _ in 0..50 {
+/// Binds the port again after a `refuse` fault. The port was free while
+/// refusing, so something else may hold it for a while; this keeps
+/// trying, since giving up would leave the listener gone for good.
+async fn rebind(addr: SocketAddr) -> TcpListener {
+    let mut tries = 0u32;
+    loop {
         match TcpListener::bind(addr).await {
-            Ok(l) => return Ok(l),
-            Err(e) => last = Some(e),
+            Ok(l) => return l,
+            Err(e) => {
+                if tries.is_multiple_of(50) {
+                    tracing::warn!(%addr, error = %e, "cannot bind the listener again, retrying");
+                }
+                tries = tries.wrapping_add(1);
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err(last.unwrap_or_else(|| std::io::Error::other("rebind failed")))
 }
 
 pub async fn serve(listener: TcpListener, router: Router, faults: Arc<Faults>) {
@@ -80,7 +87,7 @@ async fn run(
                     return Ok(());
                 }
             }
-            listener = rebind(addr).await?;
+            listener = rebind(addr).await;
             continue;
         }
         tokio::select! {

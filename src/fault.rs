@@ -170,6 +170,16 @@ pub struct FaultLayer {
 
 /// Request level faults. `refuse` is handled by the accept loop.
 pub async fn inject(State(l): State<FaultLayer>, req: Request, next: Next) -> Response {
+    // An OTLP/HTTP error body is in the encoding the request used.
+    let json = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        });
     match l.faults.take() {
         Fault::None | Fault::Refuse => next.run(req).await,
         Fault::Hang => {
@@ -229,15 +239,26 @@ pub async fn inject(State(l): State<FaultLayer>, req: Request, next: Next) -> Re
                 return Response::from_parts(parts, Body::new(body));
             }
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-            let mut st = RpcStatus::new(if status == 429 { 8 } else { 14 }, message);
-            if let Some(s) = retry_after_s {
-                st = st.with_retry_after(s);
-            }
-            let mut resp = (code, st.encode_to_vec()).into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/x-protobuf"),
-            );
+            let rpc_code = if status == 429 { 8 } else { 14 };
+            let (content_type, body) = if json {
+                let mut body = serde_json::json!({ "code": rpc_code, "message": message });
+                if let Some(s) = retry_after_s {
+                    body["details"] = serde_json::json!([{
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": format!("{s}s"),
+                    }]);
+                }
+                ("application/json", body.to_string().into_bytes())
+            } else {
+                let mut st = RpcStatus::new(rpc_code, message);
+                if let Some(s) = retry_after_s {
+                    st = st.with_retry_after(s);
+                }
+                ("application/x-protobuf", st.encode_to_vec())
+            };
+            let mut resp = (code, body).into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
             if let Some(s) = retry_after_s {
                 resp.headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from(s));

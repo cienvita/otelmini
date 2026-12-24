@@ -196,8 +196,14 @@ where
                 reason = r.reason,
                 "request rejected"
             );
-            // google.rpc.Code.INVALID_ARGUMENT
-            let status = RpcStatus::new(3, r.reason);
+            // google.rpc.Code: RESOURCE_EXHAUSTED for a body over a size
+            // limit, INVALID_ARGUMENT for the rest.
+            let code = if r.status == StatusCode::PAYLOAD_TOO_LARGE {
+                8
+            } else {
+                3
+            };
+            let status = RpcStatus::new(code, r.reason);
             if json {
                 let body = serde_json::json!({ "code": status.code, "message": status.message });
                 typed(r.status, JSON, body.to_string().into_bytes())
