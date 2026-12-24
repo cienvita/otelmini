@@ -1,0 +1,4 @@
+/dotnet/bin/
+/dotnet/obj/
+/rust/target/
+*.exe

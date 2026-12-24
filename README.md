@@ -51,6 +51,9 @@ Every endpoint, filter, fault body and response code is in
     cargo build
     cargo test
 
+`python sdk-checks/run.py` sends from the .NET, Go and Rust OpenTelemetry
+SDKs and checks what arrived; see [sdk-checks](sdk-checks/README.md).
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

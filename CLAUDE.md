@@ -14,6 +14,10 @@ Keep both in step with the code.
 Integration tests in `tests/collector.rs` start the collector on port 0
 and talk to it over HTTP and gRPC. They need no network beyond loopback.
 
+`python sdk-checks/run.py` runs real SDK senders (.NET, Go, Rust) against
+a local build. Run it after changing ingest or conversion, and update the
+results table in `sdk-checks/README.md` when SDK versions change.
+
 ## Layout
 
 * `convert.rs` turns OTLP messages into `model.rs` types. `ingest.rs`
