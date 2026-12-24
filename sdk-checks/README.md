@@ -11,7 +11,8 @@ and how it compresses and frames a request.
     python sdk-checks/run.py --only go,rust
 
 Needs Python 3 and the toolchain of each SDK: `dotnet`, `go`, `cargo`. A
-language whose toolchain is missing is reported as skipped. The script
+language whose toolchain is missing is reported as skipped, or fails the
+run with `--require-all`, which is what CI uses. The script
 builds otelmini and the senders, starts otelmini on ports 14317 to 14319,
 runs every sender once over gRPC and once over HTTP, and asserts through
 the query API. It exits non-zero if a check fails.

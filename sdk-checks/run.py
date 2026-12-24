@@ -155,6 +155,11 @@ def check(service):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--only", default=",".join(SDKS), help="comma separated: dotnet,go,rust")
+    parser.add_argument(
+        "--require-all",
+        action="store_true",
+        help="fail when a toolchain is missing, where the default is to skip it",
+    )
     args = parser.parse_args()
     chosen = [s for s in args.only.split(",") if s]
     unknown = [s for s in chosen if s not in SDKS]
@@ -186,7 +191,9 @@ def main():
         for sdk in chosen:
             tool = "cargo" if sdk == "rust" else sdk
             if shutil.which(tool) is None:
-                rows.append((sdk, "-", "-", "-", "-", "-", "skipped: %s not found" % tool))
+                failed = failed or args.require_all
+                word = "FAIL" if args.require_all else "skipped"
+                rows.append((sdk, "-", "-", "-", "-", "-", "%s: %s not found" % (word, tool)))
                 continue
             cmd = build(sdk, out)
             for transport, port in (("grpc", GRPC), ("http", HTTP)):

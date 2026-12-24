@@ -48,7 +48,7 @@ jobs:
         with:
           go-version-file: sdk-checks/go/go.mod
           cache-dependency-path: sdk-checks/go/go.sum
-      - run: python3 sdk-checks/run.py
+      - run: python3 sdk-checks/run.py --require-all
 
   docker:
     runs-on: ubuntu-latest
