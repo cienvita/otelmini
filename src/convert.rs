@@ -66,6 +66,7 @@ fn resource(r: Option<pr::Resource>) -> Arc<Resource> {
         .unwrap_or_else(|| "unknown_service".to_owned());
     Arc::new(Resource {
         service,
+        key: attr_key(&attributes),
         attributes,
     })
 }

@@ -50,7 +50,11 @@ fn time(v: &str) -> Result<u64, String> {
     };
     t.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
-        .ok_or_else(|| format!("bad time '{v}': expected RFC 3339 or a duration such as 5m"))
+        .ok_or_else(|| {
+            format!(
+                "bad time '{v}': expected RFC 3339 in UTC, ending in Z, or a duration such as 5m"
+            )
+        })
 }
 
 fn number<T: std::str::FromStr>(k: &str, v: &str) -> Result<T, String> {
@@ -160,26 +164,29 @@ impl Params {
 /// A quantile estimate from `(lower, upper, count)` buckets in ascending
 /// order, interpolating linearly inside the bucket the rank falls in.
 pub fn quantile(buckets: &[(f64, f64, u64)], q: f64) -> Option<f64> {
-    let total: u64 = buckets.iter().map(|b| b.2).sum();
-    if total == 0 {
+    // Counts come from the sender and are summed as floats, so a huge
+    // one cannot overflow.
+    let total: f64 = buckets.iter().map(|b| b.2 as f64).sum();
+    if total == 0.0 {
         return None;
     }
-    let rank = q * total as f64;
-    let mut seen = 0u64;
+    let rank = q * total;
+    let mut seen = 0f64;
     let mut last = None;
     for &(lower, upper, count) in buckets {
         if count == 0 {
             continue;
         }
         last = Some((lower, upper));
-        if (seen + count) as f64 >= rank {
+        let count = count as f64;
+        if seen + count >= rank {
             if lower.is_infinite() {
                 return Some(upper);
             }
             if upper.is_infinite() {
                 return Some(lower);
             }
-            let into = (rank - seen as f64).max(0.0) / count as f64;
+            let into = (rank - seen).max(0.0) / count;
             return Some(lower + (upper - lower) * into);
         }
         seen += count;
@@ -188,7 +195,7 @@ pub fn quantile(buckets: &[(f64, f64, u64)], q: f64) -> Option<f64> {
 }
 
 fn exp_bucket_list(scale: i32, b: &ExpBuckets) -> Vec<(f64, f64, u64)> {
-    let base = 2f64.powf(2f64.powi(-scale));
+    let base = 2f64.powf(2f64.powf(-f64::from(scale)));
     b.counts
         .iter()
         .enumerate()
@@ -302,11 +309,24 @@ pub fn trace_summaries(spans: &[Arc<SpanEntry>]) -> Vec<Json> {
     out.into_iter().map(|(_, j)| j).collect()
 }
 
+/// What tells one series of a metric from another: the resource, the
+/// scope and the point attributes.
+type SeriesKey<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+fn series_key(p: &MetricPoint) -> SeriesKey<'_> {
+    (
+        &p.resource.key,
+        &p.scope.name,
+        &p.scope.version,
+        &p.attr_key,
+    )
+}
+
 /// Metric names per service, with what kind each is and how much is stored.
 pub fn metric_list(points: &[Arc<MetricPoint>]) -> Vec<Json> {
     struct Agg<'a> {
         last: &'a MetricPoint,
-        series: BTreeSet<&'a str>,
+        series: BTreeSet<SeriesKey<'a>>,
         points: usize,
     }
     let mut by_metric: BTreeMap<(&str, &str), Agg> = BTreeMap::new();
@@ -319,7 +339,7 @@ pub fn metric_list(points: &[Arc<MetricPoint>]) -> Vec<Json> {
                 points: 0,
             });
         a.last = p;
-        a.series.insert(&p.attr_key);
+        a.series.insert(series_key(p));
         a.points += 1;
     }
     by_metric
@@ -341,13 +361,14 @@ pub fn metric_list(points: &[Arc<MetricPoint>]) -> Vec<Json> {
         .collect()
 }
 
-/// Points grouped into series by service, metric name and attribute set.
-/// Each series carries its latest point and up to `max_points` recent ones.
+/// Points grouped into series by service, metric name, resource, scope
+/// and attribute set. Each series carries its latest point and up to
+/// `max_points` recent ones.
 pub fn series_list(points: &[Arc<MetricPoint>], quantiles: &[f64], max_points: usize) -> Vec<Json> {
-    let mut by_series: BTreeMap<(&str, &str, &str), Vec<&MetricPoint>> = BTreeMap::new();
+    let mut by_series: BTreeMap<(&str, &str, SeriesKey), Vec<&MetricPoint>> = BTreeMap::new();
     for p in points {
         by_series
-            .entry((&p.resource.service, &p.name, &p.attr_key))
+            .entry((&p.resource.service, &p.name, series_key(p)))
             .or_default()
             .push(p);
     }
@@ -445,6 +466,37 @@ mod tests {
         };
         assert!(close(point_quantile(&h, 0.5).unwrap(), 4.0));
         assert!(close(point_quantile(&h, 0.75).unwrap(), 6.0));
+    }
+
+    #[test]
+    fn extreme_sender_values_do_not_overflow() {
+        let h = PointData::Histogram {
+            count: 5,
+            sum: None,
+            min: None,
+            max: None,
+            bounds: vec![10.0, 20.0],
+            counts: vec![u64::MAX, 2, 3],
+        };
+        assert!(close(point_quantile(&h, 0.5).unwrap(), 10.0));
+        for scale in [i32::MIN, i32::MAX] {
+            let h = PointData::ExpHistogram {
+                count: 1,
+                sum: None,
+                min: None,
+                max: None,
+                scale,
+                zero_count: 0,
+                zero_threshold: 0.0,
+                positive: ExpBuckets {
+                    offset: i32::MAX,
+                    counts: vec![u64::MAX, u64::MAX],
+                },
+                negative: ExpBuckets::default(),
+            };
+            // The value is meaningless; the point is that it returns.
+            let _ = point_quantile(&h, 0.5);
+        }
     }
 
     #[test]

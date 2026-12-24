@@ -110,6 +110,9 @@ pub struct Resource {
     /// `service.name`, or `unknown_service` when the sender did not set it.
     pub service: String,
     pub attributes: Attrs,
+    /// Attributes in a canonical text form. Part of the series identity,
+    /// so two instances of one service stay separate series.
+    pub key: String,
 }
 
 #[derive(Debug)]
