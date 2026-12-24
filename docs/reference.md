@@ -32,6 +32,28 @@ One ring buffer per signal. `--max-records` (default 100000) bounds each
 buffer and the oldest record is dropped first. `--max-age` additionally
 drops records by age. Nothing is written to disk.
 
+## JSON Lines files
+
+`--jsonl-dir <dir>` also writes everything received to files, one JSON
+object per line, for reading with grep, jq and tail. Off by default.
+
+| File | One line per |
+| --- | --- |
+| `logs.jsonl` | Log record, as `/api/logs` returns it |
+| `spans.jsonl` | Span, as `/api/spans` returns it |
+| `metrics.jsonl` | Data point, with its metric name, kind and attributes |
+| `rejected.jsonl` | Refused request or partial refusal, with the reason |
+
+    jq -c 'select(.severity_number >= 17) | {time, service, body}' logs.jsonl
+    grep -h 4bf92f3577b34da6a3ce929d0e0e4736 logs.jsonl spans.jsonl
+    tail -f rejected.jsonl
+
+The files are appended to across restarts and are emptied by
+`POST /api/reset`. A file that would pass `--jsonl-max-bytes` (default
+64 MiB) is renamed to `<name>.1`, replacing the previous one, and started
+again. The files and the ring buffers are bounded separately, so a file
+can hold records the API has already dropped, and the reverse.
+
 ## Query API
 
 All on port 4319, all `GET`, all JSON. A parameter an endpoint does not
@@ -135,6 +157,9 @@ mode applies to senders that hold a keep-alive connection. A request in
 flight at that moment fails.
 
 ## Limits of the counters
+
+`compressed_requests` counts requests that arrived gzip compressed, which
+shows whether a sender's compression setting took effect.
 
 A gRPC request that tonic refuses before the service runs (undecodable or
 over the size limit) is counted as a rejected request with 0 bytes,

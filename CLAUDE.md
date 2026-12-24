@@ -21,6 +21,8 @@ and talk to it over HTTP and gRPC. They need no network beyond loopback.
 * `serve.rs` is the accept loop for both OTLP ports. It exists so the
   `refuse` fault can close the socket and so a fault change can drop open
   connections. The admin port uses plain `axum::serve`.
+* `jsonl.rs` is the optional file copy. `store.rs` writes to it under
+  its own lock so lines stay in sequence order.
 * `fault.rs` holds the request level faults as one middleware for both
   listeners.
 * `api.rs` and `hooks.rs` are the admin port; `query.rs` has the filters

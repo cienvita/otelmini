@@ -209,6 +209,8 @@ async fn http_gzip_request_is_accepted() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(api(&r, "/api/logs").await["total"], 3);
+    let stats = api(&r, "/api/stats").await;
+    assert_eq!(stats["signals"]["logs"]["total"]["compressed_requests"], 1);
 }
 
 #[tokio::test]
@@ -794,6 +796,114 @@ async fn wait_returns_when_records_arrive_and_reset_clears_them() {
     assert_eq!(api(&r, "/api/services").await, json!([]));
     let stats = api(&r, "/api/stats").await;
     assert_eq!(stats["signals"]["logs"]["total"]["requests"], 0);
+}
+
+fn read_lines(dir: &std::path::Path, name: &str) -> Vec<Value> {
+    std::fs::read_to_string(dir.join(name))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("each line is JSON"))
+        .collect()
+}
+
+#[tokio::test]
+async fn jsonl_files_mirror_what_arrives() {
+    let dir = std::env::temp_dir().join(format!("otelmini-it-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let r = otelmini::start(Config {
+        grpc_port: 0,
+        http_port: 0,
+        api_port: 0,
+        jsonl_dir: Some(dir.clone()),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+
+    post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    post(&r, "/v1/logs", vec![0xff; 16]).await;
+    let mut grpc = MetricsServiceClient::connect(format!("http://{}", r.grpc))
+        .await
+        .unwrap()
+        .send_compressed(CompressionEncoding::Gzip);
+    grpc.export(metrics("api", all_five_kinds(10, 1_000)))
+        .await
+        .unwrap();
+    let span = Span {
+        trace_id: vec![7; 16],
+        span_id: vec![1; 8],
+        name: "work".to_owned(),
+        ..Default::default()
+    };
+    let bad_span = Span {
+        trace_id: vec![7; 3],
+        ..span.clone()
+    };
+    let traces = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource("api"),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![span, bad_span],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    post(&r, "/v1/traces", traces.encode_to_vec()).await;
+
+    let logs = read_lines(&dir, "logs.jsonl");
+    assert_eq!(logs.len(), 3);
+    assert_eq!(logs[2]["body"], "db Timeout after 5s");
+    assert_eq!(logs[2]["service"], "api");
+    assert_eq!(logs[2]["seq"], 3);
+
+    let points = read_lines(&dir, "metrics.jsonl");
+    assert_eq!(points.len(), 6);
+    assert_eq!(points[0]["name"], "requests");
+    assert_eq!(points[0]["attributes"]["route"], "/a");
+    assert_eq!(points[0]["value"], 10);
+    let latency = points.iter().find(|p| p["name"] == "latency").unwrap();
+    assert_eq!(latency["kind"], "histogram");
+    assert_eq!(latency["quantiles"]["0.5"], 10.0);
+
+    let spans = read_lines(&dir, "spans.jsonl");
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0]["name"], "work");
+
+    let rejected = read_lines(&dir, "rejected.jsonl");
+    assert_eq!(rejected.len(), 2);
+    assert_eq!(rejected[0]["status"], 400);
+    assert_eq!(rejected[0]["signal"], "logs");
+    assert!(rejected[0]["time"].is_string());
+    assert_eq!(rejected[1]["partial"], true);
+    assert_eq!(rejected[1]["records_rejected"], 1);
+
+    let stats = api(&r, "/api/stats").await;
+    assert_eq!(
+        stats["signals"]["metrics"]["total"]["compressed_requests"],
+        1
+    );
+    assert_eq!(stats["signals"]["logs"]["total"]["compressed_requests"], 0);
+    assert!(stats["jsonl_dir"].is_string());
+
+    client()
+        .post(format!("http://{}/api/reset", r.api))
+        .send()
+        .await
+        .unwrap();
+    for name in [
+        "logs.jsonl",
+        "metrics.jsonl",
+        "spans.jsonl",
+        "rejected.jsonl",
+    ] {
+        assert!(read_lines(&dir, name).is_empty(), "{name} is emptied");
+    }
+    post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(read_lines(&dir, "logs.jsonl").len(), 3);
+
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

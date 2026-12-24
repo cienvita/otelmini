@@ -21,6 +21,9 @@ or on other hosts. `--help` lists the rest.
     OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317   # gRPC
     OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # http/protobuf
 
+Add `--jsonl-dir <dir>` to also get `logs.jsonl`, `spans.jsonl`,
+`metrics.jsonl` and `rejected.jsonl`, one record per line, for grep and jq.
+
 ## Query
 
     curl 'localhost:4319/api/services?within=1m'

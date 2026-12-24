@@ -86,6 +86,8 @@ impl TraceService for Svc {
     }
 }
 
+/// Counts compressed requests, which only the request headers show.
+///
 /// tonic answers a request it cannot decode, or one over the size limit,
 /// before the service is called. Such an answer carries its status in the
 /// response headers, which is where this counts and logs it.
@@ -96,6 +98,23 @@ async fn account(
     next: Next,
 ) -> HttpResponse {
     let path = req.uri().path().to_owned();
+    let signal = if path.contains(".logs.") {
+        Some(Signal::Logs)
+    } else if path.contains(".metrics.") {
+        Some(Signal::Metrics)
+    } else if path.contains(".trace.") {
+        Some(Signal::Traces)
+    } else {
+        None
+    };
+    let sender = peer.sender();
+    let gzip = req
+        .headers()
+        .get("grpc-encoding")
+        .is_some_and(|v| v.as_bytes() == b"gzip");
+    if let (Some(signal), true) = (signal, gzip) {
+        app.store.record_compressed(signal, &sender);
+    }
     let resp = next.run(req).await;
     let header = |name: &str| {
         resp.headers()
@@ -108,16 +127,6 @@ async fn account(
     if code.is_empty() || code == "0" {
         return resp;
     }
-    let signal = if path.contains(".logs.") {
-        Some(Signal::Logs)
-    } else if path.contains(".metrics.") {
-        Some(Signal::Metrics)
-    } else if path.contains(".trace.") {
-        Some(Signal::Traces)
-    } else {
-        None
-    };
-    let sender = peer.sender();
     let reason = header("grpc-message");
     if let Some(signal) = signal {
         // 13 is INTERNAL, which tonic uses for a body it could not
@@ -126,6 +135,13 @@ async fn account(
         app.store
             .record_rejected_request(signal, &sender, 0, decode_error);
     }
+    app.store.log_rejection(serde_json::json!({
+        "signal": signal.map(Signal::as_str),
+        "transport": "grpc",
+        "sender": sender,
+        "grpc_status": code,
+        "reason": reason,
+    }));
     tracing::warn!(
         signal = signal.map(Signal::as_str).unwrap_or("unknown"),
         transport = "grpc",

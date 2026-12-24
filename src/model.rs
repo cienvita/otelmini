@@ -324,6 +324,25 @@ impl MetricPoint {
         }
     }
 
+    /// The point with its metric and series identity, for output that
+    /// shows points one by one and not grouped into series.
+    pub fn to_flat_json(&self) -> Json {
+        let mut m = Map::new();
+        m.insert("service".into(), json!(self.resource.service));
+        m.insert("name".into(), json!(self.name));
+        m.insert("kind".into(), json!(self.kind.as_str()));
+        m.insert("unit".into(), json!(self.unit));
+        m.insert("temporality".into(), json!(self.temporality));
+        m.insert("monotonic".into(), json!(self.monotonic));
+        m.insert("attributes".into(), attrs_json(&self.attributes));
+        if let Json::Object(point) = self.to_json(&[0.5, 0.95, 0.99]) {
+            m.extend(point);
+        }
+        m.insert("resource".into(), attrs_json(&self.resource.attributes));
+        m.insert("scope".into(), self.scope.to_json());
+        Json::Object(m)
+    }
+
     pub fn to_json(&self, quantiles: &[f64]) -> Json {
         let mut m = Map::new();
         m.insert("seq".into(), json!(self.seq));

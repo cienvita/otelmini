@@ -1,6 +1,7 @@
 use clap::Parser;
 use otelmini::{Config, Limits};
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// OTLP collector for development and test environments.
@@ -39,6 +40,16 @@ struct Args {
     /// Largest request body in bytes, after decompression.
     #[arg(long, default_value_t = 64 << 20)]
     max_decompressed_bytes: usize,
+
+    /// Also write everything received to logs.jsonl, spans.jsonl,
+    /// metrics.jsonl and rejected.jsonl in this directory.
+    #[arg(long)]
+    jsonl_dir: Option<PathBuf>,
+
+    /// Size in bytes at which a jsonl file is renamed to <name>.1 and
+    /// started again.
+    #[arg(long, default_value_t = 64 << 20)]
+    jsonl_max_bytes: u64,
 }
 
 #[tokio::main]
@@ -57,6 +68,8 @@ async fn main() -> anyhow::Result<()> {
         api_port: args.api_port,
         max_records: args.max_records,
         max_age: args.max_age,
+        jsonl_dir: args.jsonl_dir,
+        jsonl_max_bytes: args.jsonl_max_bytes,
         limits: Limits {
             max_body_bytes: args.max_body_bytes,
             max_decompressed_bytes: args.max_decompressed_bytes,

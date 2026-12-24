@@ -153,6 +153,9 @@ where
 {
     let sender = peer.sender();
     let json = header_token(&headers, header::CONTENT_TYPE) == JSON;
+    if header_token(&headers, header::CONTENT_ENCODING) == "gzip" {
+        app.store.record_compressed(signal, &sender);
+    }
     match decode::<Req>(&app, &headers, body).await {
         Ok((req, bytes)) => {
             let resp = store(&app, &sender, bytes, req);
@@ -178,6 +181,13 @@ where
         Err(r) => {
             app.store
                 .record_rejected_request(signal, &sender, r.bytes, r.decode_error);
+            app.store.log_rejection(serde_json::json!({
+                "signal": signal.as_str(),
+                "transport": "http",
+                "sender": sender,
+                "status": r.status.as_u16(),
+                "reason": r.reason,
+            }));
             tracing::warn!(
                 signal = signal.as_str(),
                 transport = "http",

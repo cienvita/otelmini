@@ -7,6 +7,7 @@ pub mod convert;
 pub mod fault;
 pub mod hooks;
 pub mod ingest;
+pub mod jsonl;
 pub mod model;
 pub mod otlp_grpc;
 pub mod otlp_http;
@@ -18,6 +19,7 @@ pub mod store;
 use anyhow::Context;
 use fault::{FaultLayer, Faults};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use store::Store;
@@ -35,6 +37,11 @@ pub struct Config {
     pub max_records: usize,
     pub max_age: Option<Duration>,
     pub limits: Limits,
+    /// Also write everything received to JSON Lines files in this
+    /// directory.
+    pub jsonl_dir: Option<PathBuf>,
+    /// Size at which a JSON Lines file is rotated.
+    pub jsonl_max_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +60,8 @@ impl Default for Config {
             api_port: 4319,
             max_records: 100_000,
             max_age: None,
+            jsonl_dir: None,
+            jsonl_max_bytes: 64 << 20,
             limits: Limits {
                 max_body_bytes: 16 << 20,
                 max_decompressed_bytes: 64 << 20,
@@ -95,8 +104,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     let http = bind(cfg.http_port, "OTLP/HTTP").await?;
     let api = bind(cfg.api_port, "the admin API").await?;
 
+    let jsonl = match &cfg.jsonl_dir {
+        Some(dir) => Some(
+            jsonl::Jsonl::open(dir, cfg.jsonl_max_bytes)
+                .with_context(|| format!("cannot open jsonl files in {}", dir.display()))?,
+        ),
+        None => None,
+    };
     let app = Arc::new(App {
-        store: Store::new(cfg.max_records, cfg.max_age),
+        store: Store::new(cfg.max_records, cfg.max_age, jsonl),
         faults: Arc::new(Faults::new()),
         limits: cfg.limits,
     });

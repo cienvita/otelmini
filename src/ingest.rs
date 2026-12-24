@@ -27,6 +27,14 @@ fn account(
     app.store
         .record_request(signal, sender, bytes, accepted, rejected);
     if rejected > 0 {
+        app.store.log_rejection(serde_json::json!({
+            "signal": signal.as_str(),
+            "sender": sender,
+            "partial": true,
+            "records_accepted": accepted,
+            "records_rejected": rejected,
+            "reason": reason,
+        }));
         tracing::warn!(
             signal = signal.as_str(),
             sender,

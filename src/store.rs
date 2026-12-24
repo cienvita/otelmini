@@ -1,6 +1,7 @@
 //! In-memory storage: one ring buffer per signal, bounded by record count
 //! and optionally by age, plus the ingest counters.
 
+use crate::jsonl::{Jsonl, Stream};
 use crate::model::{LogEntry, MetricPoint, SpanEntry, now_ns, time_json};
 use serde::Serialize;
 use serde_json::{Map, Value as Json, json};
@@ -33,6 +34,8 @@ pub struct Counters {
     pub requests: u64,
     pub rejected_requests: u64,
     pub decode_errors: u64,
+    /// Requests that arrived gzip compressed.
+    pub compressed_requests: u64,
     pub records_accepted: u64,
     pub records_rejected: u64,
     pub bytes: u64,
@@ -43,6 +46,7 @@ impl Counters {
         self.requests += o.requests;
         self.rejected_requests += o.rejected_requests;
         self.decode_errors += o.decode_errors;
+        self.compressed_requests += o.compressed_requests;
         self.records_accepted += o.records_accepted;
         self.records_rejected += o.records_rejected;
         self.bytes += o.bytes;
@@ -73,6 +77,7 @@ pub struct Store {
     max_age: Option<Duration>,
     version: watch::Sender<u64>,
     started: Instant,
+    jsonl: Option<Jsonl>,
 }
 
 fn prune<T>(q: &mut VecDeque<Arc<T>>, received: impl Fn(&T) -> u64, cutoff: u64) {
@@ -82,13 +87,14 @@ fn prune<T>(q: &mut VecDeque<Arc<T>>, received: impl Fn(&T) -> u64, cutoff: u64)
 }
 
 impl Store {
-    pub fn new(max_records: usize, max_age: Option<Duration>) -> Self {
+    pub fn new(max_records: usize, max_age: Option<Duration>, jsonl: Option<Jsonl>) -> Self {
         Store {
             inner: Mutex::new(Inner::default()),
             max_records: max_records.max(1),
             max_age,
             version: watch::channel(0).0,
             started: Instant::now(),
+            jsonl,
         }
     }
 
@@ -120,9 +126,14 @@ impl Store {
             return;
         }
         let mut g = self.lock();
+        let mut lines = String::new();
         for mut r in records {
             g.seq += 1;
             r.seq = g.seq;
+            if self.jsonl.is_some() {
+                lines.push_str(&r.to_json().to_string());
+                lines.push('\n');
+            }
             let s = g.services.entry(r.resource.service.clone()).or_default();
             s.last_seen_ns = r.received_ns;
             s.logs += 1;
@@ -130,6 +141,10 @@ impl Store {
                 g.logs.pop_front();
             }
             g.logs.push_back(Arc::new(r));
+        }
+        // Written under the lock so lines are in sequence order.
+        if let Some(j) = &self.jsonl {
+            j.append(Stream::Logs, &lines);
         }
         drop(g);
         self.changed();
@@ -140,9 +155,14 @@ impl Store {
             return;
         }
         let mut g = self.lock();
+        let mut lines = String::new();
         for mut r in records {
             g.seq += 1;
             r.seq = g.seq;
+            if self.jsonl.is_some() {
+                lines.push_str(&r.to_flat_json().to_string());
+                lines.push('\n');
+            }
             let s = g.services.entry(r.resource.service.clone()).or_default();
             s.last_seen_ns = r.received_ns;
             s.points += 1;
@@ -150,6 +170,10 @@ impl Store {
                 g.points.pop_front();
             }
             g.points.push_back(Arc::new(r));
+        }
+        // Written under the lock so lines are in sequence order.
+        if let Some(j) = &self.jsonl {
+            j.append(Stream::Metrics, &lines);
         }
         drop(g);
         self.changed();
@@ -160,9 +184,14 @@ impl Store {
             return;
         }
         let mut g = self.lock();
+        let mut lines = String::new();
         for mut r in records {
             g.seq += 1;
             r.seq = g.seq;
+            if self.jsonl.is_some() {
+                lines.push_str(&r.to_json().to_string());
+                lines.push('\n');
+            }
             let s = g.services.entry(r.resource.service.clone()).or_default();
             s.last_seen_ns = r.received_ns;
             s.spans += 1;
@@ -170,6 +199,10 @@ impl Store {
                 g.spans.pop_front();
             }
             g.spans.push_back(Arc::new(r));
+        }
+        // Written under the lock so lines are in sequence order.
+        if let Some(j) = &self.jsonl {
+            j.append(Stream::Spans, &lines);
         }
         drop(g);
         self.changed();
@@ -190,6 +223,27 @@ impl Store {
         c.bytes += bytes as u64;
         c.records_accepted += accepted as u64;
         c.records_rejected += rejected.max(0) as u64;
+    }
+
+    /// Counts a request that arrived gzip compressed, on top of whichever
+    /// of the two calls below counts the request itself.
+    pub fn record_compressed(&self, signal: Signal, sender: &str) {
+        let mut g = self.lock();
+        g.stats
+            .entry((signal, sender.to_owned()))
+            .or_default()
+            .compressed_requests += 1;
+    }
+
+    /// Adds a line to `rejected.jsonl`, stamped with the current time.
+    pub fn log_rejection(&self, mut entry: Json) {
+        if let Some(j) = &self.jsonl {
+            let mut line = json!({ "time": time_json(now_ns()) });
+            if let (Some(line), Some(entry)) = (line.as_object_mut(), entry.as_object_mut()) {
+                line.append(entry);
+            }
+            j.append_value(Stream::Rejected, &line);
+        }
     }
 
     /// Counts a request that was refused as a whole.
@@ -237,13 +291,17 @@ impl Store {
             .collect()
     }
 
-    /// Drops stored records, counters and last-seen times.
+    /// Drops stored records, counters and last-seen times, and empties the
+    /// JSON Lines files.
     pub fn reset(&self) {
         let mut g = self.lock();
         let seq = g.seq;
         *g = Inner::default();
         // Sequence numbers keep rising so a reader can tell old from new.
         g.seq = seq;
+        if let Some(j) = &self.jsonl {
+            j.truncate();
+        }
         drop(g);
         self.changed();
     }
@@ -302,6 +360,7 @@ impl Store {
                 "max_records_per_signal": self.max_records,
                 "max_age_s": self.max_age.map(|d| d.as_secs()),
             },
+            "jsonl_dir": self.jsonl.as_ref().map(|j| j.dir().display().to_string()),
             "signals": signals,
         })
     }
