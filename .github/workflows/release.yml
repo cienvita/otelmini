@@ -1,41 +1,38 @@
 name: Release
 
-# A tag like v0.1.0 builds the binaries and the image, then publishes a
-# release and pushes the image to ghcr.io. A manual run builds the same
-# things and publishes nothing.
+# Pushing a tag like v0.1.0 builds the binaries and the image, pushes the
+# image to ghcr.io and publishes a release. A manual run builds the same
+# things and publishes nothing, whatever ref it is started on.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  GH_TOKEN: ${{ github.token }}
-  GH_REPO: ${{ github.repository }}
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
-  create:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Check the tag matches Cargo.toml
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push'
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
             exit 1
           fi
-      - name: Create draft release
-        if: github.ref_type == 'tag'
-        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
 
   build:
-    needs: create
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +53,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
       - name: Install musl tools
         if: endsWith(matrix.target, '-musl')
@@ -77,12 +76,15 @@ jobs:
             tar czf "$name.tar.gz" "$name"
             echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
           fi
-      - name: Upload to the release
-        if: github.ref_type == 'tag'
-        run: gh release upload "$GITHUB_REF_NAME" "${{ steps.package.outputs.file }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ steps.package.outputs.file }}
+          if-no-files-found: error
+          retention-days: 1
 
   image:
-    needs: create
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -97,33 +99,52 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: docker build -t "$IMAGE:build" --label "org.opencontainers.image.version=${GITHUB_REF_NAME#v}" .
       - name: Push
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           tag="$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
           docker tag "$IMAGE:build" "$tag"
           docker push "$tag"
 
-  manifest:
-    needs: image
-    if: github.ref_type == 'tag'
+  # Nothing is published until every binary and both images have built.
+  publish:
+    needs: [build, image]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
+      contents: write
       packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Publish the multi-arch tags
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the multi-arch image
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           version="${GITHUB_REF_NAME#v}"
-          docker buildx imagetools create \
-            -t "$IMAGE:$version" -t "$IMAGE:latest" \
+          tags=(-t "$IMAGE:$version")
+          # A pre-release such as v0.2.0-rc.1 does not move latest.
+          case "$version" in
+            *-*) ;;
+            *) tags+=(-t "$IMAGE:latest") ;;
+          esac
+          docker buildx imagetools create "${tags[@]}" \
             "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
-
-  publish:
-    needs: [build, manifest]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    steps:
-      - run: gh release edit "$GITHUB_REF_NAME" --draft=false
+      - name: Publish the release
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
+            --title "$GITHUB_REF_NAME" "${flags[@]}"
