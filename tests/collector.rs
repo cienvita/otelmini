@@ -502,6 +502,8 @@ async fn bad_requests_are_refused_and_counted() {
 
     let too_big = post(&r, "/v1/logs", vec![0; 2048]).await;
     assert_eq!(too_big.status(), 413);
+    let status = otelmini::status::RpcStatus::decode(too_big.bytes().await.unwrap()).unwrap();
+    assert_eq!(status.code, 8, "RESOURCE_EXHAUSTED");
 
     // Small on the wire, large once decompressed.
     let bomb = client()
@@ -544,6 +546,30 @@ async fn grpc_request_over_the_size_limit_is_refused_and_counted() {
     assert_eq!(total["rejected_requests"], 1);
     assert_eq!(total["decode_errors"], 0);
     assert_eq!(stats["stored"]["logs"], 0);
+}
+
+#[tokio::test]
+async fn grpc_body_limit_applies_to_uncompressed_messages() {
+    let r = start_with(Limits {
+        max_body_bytes: 1024,
+        max_decompressed_bytes: 1 << 20,
+    })
+    .await;
+    let big = logs("api", vec![log(9, &"x".repeat(4096), vec![])]);
+    let mut grpc = LogsServiceClient::connect(format!("http://{}", r.grpc))
+        .await
+        .unwrap();
+    let err = grpc.export(big.clone()).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    grpc.export(sample_logs()).await.unwrap();
+
+    // A gzip message is held to the decompressed limit only.
+    let mut gz = grpc.send_compressed(CompressionEncoding::Gzip);
+    gz.export(big).await.unwrap();
+
+    let stats = api(&r, "/api/stats").await;
+    assert_eq!(stats["signals"]["logs"]["total"]["rejected_requests"], 1);
+    assert_eq!(stats["stored"]["logs"], 4);
 }
 
 #[tokio::test]
@@ -615,7 +641,11 @@ async fn status_fault_reaches_grpc_senders_as_a_grpc_status() {
         let err = grpc.export(sample_logs()).await.unwrap_err();
         code = Some(err.code());
         if err.code() == tonic::Code::ResourceExhausted {
-            assert!(!err.details().is_empty(), "RetryInfo is attached");
+            let status = otelmini::status::RpcStatus::decode(err.details()).unwrap();
+            let detail = &status.details[0];
+            assert_eq!(detail.type_url, "type.googleapis.com/google.rpc.RetryInfo");
+            let info = otelmini::status::RetryInfo::decode(detail.value.as_slice()).unwrap();
+            assert_eq!(info.retry_delay.unwrap().seconds, 1);
             break;
         }
     }
@@ -928,4 +958,175 @@ async fn oldest_records_are_dropped_at_the_limit() {
     let stored = api(&r, "/api/logs").await;
     assert_eq!(stored["total"], 2);
     assert_eq!(stored["items"][0]["body"], "slow query");
+}
+
+#[tokio::test]
+async fn status_fault_answers_a_json_sender_in_json() {
+    let r = start().await;
+    set_fault(
+        &r,
+        json!({ "mode": "status", "status": 429, "retry_after_s": 3 }),
+    )
+    .await;
+    let resp = client()
+        .post(format!("http://{}/v1/logs", r.http))
+        .header("content-type", "application/json; charset=utf-8")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    assert_eq!(resp.headers()["retry-after"], "3");
+    let body: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["code"], 8);
+    assert_eq!(body["details"][0]["retryDelay"], "3s");
+
+    let proto = post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(proto.headers()["content-type"], PROTOBUF);
+    let status = otelmini::status::RpcStatus::decode(proto.bytes().await.unwrap()).unwrap();
+    assert_eq!(status.code, 8);
+}
+
+#[tokio::test]
+async fn after_seq_pages_forward_without_skipping() {
+    let r = start().await;
+    let records = (0..7)
+        .map(|i| log(9, &format!("line {i}"), vec![]))
+        .collect();
+    post(&r, "/v1/logs", logs("api", records).encode_to_vec()).await;
+
+    // Without a cursor, limit means the most recent.
+    let recent = api(&r, "/api/logs?limit=3").await;
+    assert_eq!(recent["items"][0]["body"], "line 4");
+
+    let mut cursor = 0;
+    let mut seen = Vec::new();
+    loop {
+        let page = api(&r, &format!("/api/logs?after_seq={cursor}&limit=3")).await;
+        let items = page["items"].as_array().unwrap();
+        if items.is_empty() {
+            // An empty page hands the cursor back.
+            assert_eq!(page["last_seq"], cursor);
+            break;
+        }
+        seen.extend(items.iter().map(|i| i["body"].as_str().unwrap().to_owned()));
+        cursor = page["last_seq"].as_u64().unwrap();
+    }
+    let want: Vec<String> = (0..7).map(|i| format!("line {i}")).collect();
+    assert_eq!(seen, want);
+}
+
+#[tokio::test]
+async fn instances_and_scopes_are_separate_series() {
+    use pm::metric::Data;
+    let r = start().await;
+    let export = |instance: &str, scope: &str, value: i64, start: u64| {
+        let sum = Data::Sum(pm::Sum {
+            data_points: vec![number_point(value, start, vec![])],
+            aggregation_temporality: 2,
+            is_monotonic: true,
+        });
+        ExportMetricsServiceRequest {
+            resource_metrics: vec![pm::ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![
+                        kv("service.name", "api"),
+                        kv("service.instance.id", instance),
+                    ],
+                    ..Default::default()
+                }),
+                scope_metrics: vec![pm::ScopeMetrics {
+                    scope: Some(
+                        opentelemetry_proto::tonic::common::v1::InstrumentationScope {
+                            name: scope.to_owned(),
+                            ..Default::default()
+                        },
+                    ),
+                    metrics: vec![metric("requests", sum)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    };
+    // Two instances with different start times, interleaved. Read as one
+    // series this would look like a restart on every export.
+    for value in 1..=3 {
+        for (instance, start) in [("a", 1_000), ("b", 2_000)] {
+            let req = export(instance, "http", value, start);
+            post(&r, "/v1/metrics", req.encode_to_vec()).await;
+        }
+    }
+    post(
+        &r,
+        "/v1/metrics",
+        export("a", "db", 9, 1_000).encode_to_vec(),
+    )
+    .await;
+
+    let series = api(&r, "/api/series?name=requests").await;
+    assert_eq!(series["total"], 3);
+    for s in series["items"].as_array().unwrap() {
+        assert_eq!(s["resets"], 0, "{s}");
+    }
+    let a = api(
+        &r,
+        "/api/series?name=requests&resource=service.instance.id%3Da",
+    )
+    .await;
+    assert_eq!(a["total"], 2);
+    assert_eq!(api(&r, "/api/metrics").await["items"][0]["series"], 3);
+}
+
+#[tokio::test]
+async fn logs_and_metrics_with_bad_fields_are_a_partial_success() {
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceResponse;
+    let r = start().await;
+    let mut bad = log(9, "bad id", vec![]);
+    bad.trace_id = vec![1; 3];
+    let req = logs("api", vec![log(9, "fine", vec![]), bad]);
+    let resp = post(&r, "/v1/logs", req.encode_to_vec()).await;
+    let decoded = ExportLogsServiceResponse::decode(resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(decoded.partial_success.unwrap().rejected_log_records, 1);
+    assert_eq!(api(&r, "/api/logs").await["total"], 1);
+
+    let gauge = || {
+        pm::metric::Data::Gauge(pm::Gauge {
+            data_points: vec![number_point(1, 0, vec![])],
+        })
+    };
+    let req = metrics("api", vec![metric("up", gauge()), metric("", gauge())]);
+    let resp = post(&r, "/v1/metrics", req.encode_to_vec()).await;
+    let decoded = ExportMetricsServiceResponse::decode(resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(decoded.partial_success.unwrap().rejected_data_points, 1);
+    assert_eq!(api(&r, "/api/metrics").await["total"], 1);
+}
+
+#[tokio::test]
+async fn records_older_than_max_age_are_dropped() {
+    let r = otelmini::start(Config {
+        grpc_port: 0,
+        http_port: 0,
+        api_port: 0,
+        max_age: Some(Duration::from_millis(300)),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(api(&r, "/api/logs").await["total"], 3);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(api(&r, "/api/logs").await["total"], 0);
+    // Counters are not affected by eviction.
+    let stats = api(&r, "/api/stats").await;
+    assert_eq!(stats["signals"]["logs"]["total"]["records_accepted"], 3);
+}
+
+#[tokio::test]
+async fn wait_caps_an_absurd_timeout() {
+    let r = start().await;
+    post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    let waited = api(&r, "/api/wait?signal=logs&count=3&timeout=500000000000y").await;
+    assert_eq!(waited["matched"], true);
 }
