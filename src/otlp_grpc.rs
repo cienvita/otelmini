@@ -1,0 +1,161 @@
+//! OTLP/gRPC: the three Export services, plain text, with gzip.
+
+use crate::serve::Peer;
+use crate::store::Signal;
+use crate::{App, ingest};
+use axum::extract::{Request as HttpRequest, State};
+use axum::middleware::Next;
+use axum::response::Response as HttpResponse;
+use axum::{Extension, Router};
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{
+    LogsService, LogsServiceServer,
+};
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
+use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::{
+    MetricsService, MetricsServiceServer,
+};
+use opentelemetry_proto::tonic::collector::metrics::v1::{
+    ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+};
+use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::{
+    TraceService, TraceServiceServer,
+};
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTraceServiceRequest, ExportTraceServiceResponse,
+};
+use prost::Message;
+use std::sync::Arc;
+use tonic::codec::CompressionEncoding::Gzip;
+use tonic::service::Routes;
+use tonic::{Request, Response, Status};
+
+#[derive(Clone)]
+struct Svc {
+    app: Arc<App>,
+}
+
+fn sender<T>(req: &Request<T>) -> String {
+    req.extensions()
+        .get::<Peer>()
+        .map(Peer::sender)
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+#[tonic::async_trait]
+impl LogsService for Svc {
+    async fn export(
+        &self,
+        request: Request<ExportLogsServiceRequest>,
+    ) -> Result<Response<ExportLogsServiceResponse>, Status> {
+        let sender = sender(&request);
+        let req = request.into_inner();
+        let bytes = req.encoded_len();
+        Ok(Response::new(ingest::logs(&self.app, &sender, bytes, req)))
+    }
+}
+
+#[tonic::async_trait]
+impl MetricsService for Svc {
+    async fn export(
+        &self,
+        request: Request<ExportMetricsServiceRequest>,
+    ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+        let sender = sender(&request);
+        let req = request.into_inner();
+        let bytes = req.encoded_len();
+        Ok(Response::new(ingest::metrics(
+            &self.app, &sender, bytes, req,
+        )))
+    }
+}
+
+#[tonic::async_trait]
+impl TraceService for Svc {
+    async fn export(
+        &self,
+        request: Request<ExportTraceServiceRequest>,
+    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+        let sender = sender(&request);
+        let req = request.into_inner();
+        let bytes = req.encoded_len();
+        Ok(Response::new(ingest::traces(
+            &self.app, &sender, bytes, req,
+        )))
+    }
+}
+
+/// tonic answers a request it cannot decode, or one over the size limit,
+/// before the service is called. Such an answer carries its status in the
+/// response headers, which is where this counts and logs it.
+async fn account(
+    State(app): State<Arc<App>>,
+    Extension(peer): Extension<Peer>,
+    req: HttpRequest,
+    next: Next,
+) -> HttpResponse {
+    let path = req.uri().path().to_owned();
+    let resp = next.run(req).await;
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let code = header("grpc-status");
+    if code.is_empty() || code == "0" {
+        return resp;
+    }
+    let signal = if path.contains(".logs.") {
+        Some(Signal::Logs)
+    } else if path.contains(".metrics.") {
+        Some(Signal::Metrics)
+    } else if path.contains(".trace.") {
+        Some(Signal::Traces)
+    } else {
+        None
+    };
+    let sender = peer.sender();
+    let reason = header("grpc-message");
+    if let Some(signal) = signal {
+        // 13 is INTERNAL, which tonic uses for a body it could not
+        // decompress or decode. Size limits are 8 and 11.
+        let decode_error = code == "13";
+        app.store
+            .record_rejected_request(signal, &sender, 0, decode_error);
+    }
+    tracing::warn!(
+        signal = signal.map(Signal::as_str).unwrap_or("unknown"),
+        transport = "grpc",
+        sender,
+        path,
+        grpc_status = code,
+        reason,
+        "request rejected"
+    );
+    resp
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    let max = app.limits.max_decompressed_bytes;
+    let svc = Svc { app: app.clone() };
+    let logs = LogsServiceServer::new(svc.clone())
+        .accept_compressed(Gzip)
+        .send_compressed(Gzip)
+        .max_decoding_message_size(max);
+    let metrics = MetricsServiceServer::new(svc.clone())
+        .accept_compressed(Gzip)
+        .send_compressed(Gzip)
+        .max_decoding_message_size(max);
+    let traces = TraceServiceServer::new(svc)
+        .accept_compressed(Gzip)
+        .send_compressed(Gzip)
+        .max_decoding_message_size(max);
+    Routes::new(logs)
+        .add_service(metrics)
+        .add_service(traces)
+        .into_axum_router()
+        .layer(axum::middleware::from_fn_with_state(app, account))
+}

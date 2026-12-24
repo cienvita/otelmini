@@ -1,0 +1,256 @@
+//! Fault modes for the two OTLP listeners, switchable at runtime. The
+//! admin listener is never affected.
+
+use crate::status::RpcStatus;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use prost::Message;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as Json, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Fault {
+    /// Normal operation.
+    None,
+    /// Close the listening sockets, so connects are refused.
+    Refuse,
+    /// Accept the request and never answer it.
+    Hang,
+    /// Ingest the request, then hold the response back.
+    Slow { delay_ms: u64 },
+    /// Start a response and drop the connection partway through the body.
+    Close,
+    /// Answer with a retryable status without ingesting.
+    Status {
+        status: u16,
+        #[serde(default)]
+        retry_after_s: Option<u64>,
+    },
+    /// Answer with a redirect without ingesting.
+    Redirect {
+        location: String,
+        #[serde(default = "default_redirect")]
+        status: u16,
+    },
+}
+
+fn default_redirect() -> u16 {
+    307
+}
+
+/// What `PUT /api/fault` takes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaultSpec {
+    #[serde(flatten)]
+    pub fault: Fault,
+    /// Apply to this many requests, then go back to normal. Not used by
+    /// `refuse`, which works on connections.
+    #[serde(default)]
+    pub times: Option<u64>,
+}
+
+struct Active {
+    spec: FaultSpec,
+    remaining: AtomicU64,
+}
+
+pub struct Faults {
+    tx: watch::Sender<Arc<Active>>,
+    generation: watch::Sender<u64>,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn active(spec: FaultSpec) -> Arc<Active> {
+    Arc::new(Active {
+        remaining: AtomicU64::new(spec.times.unwrap_or(0)),
+        spec,
+    })
+}
+
+impl Faults {
+    pub fn new() -> Self {
+        let none = FaultSpec {
+            fault: Fault::None,
+            times: None,
+        };
+        Faults {
+            tx: watch::channel(active(none)).0,
+            generation: watch::channel(0).0,
+        }
+    }
+
+    pub fn set(&self, spec: FaultSpec) -> Result<(), String> {
+        match &spec.fault {
+            Fault::Status { status, .. } if !(400..=599).contains(status) => {
+                return Err(format!("status {status} is not a 4xx or 5xx status"));
+            }
+            Fault::Redirect { status, .. } if !(300..=399).contains(status) => {
+                return Err(format!("status {status} is not a 3xx status"));
+            }
+            Fault::Redirect { location, .. } if HeaderValue::from_str(location).is_err() => {
+                return Err("location is not a valid header value".to_owned());
+            }
+            _ => {}
+        }
+        if spec.times == Some(0) {
+            return Err("times must be at least 1".to_owned());
+        }
+        if spec.times.is_some() && spec.fault == Fault::Refuse {
+            return Err("times does not apply to refuse".to_owned());
+        }
+        self.replace(spec);
+        Ok(())
+    }
+
+    pub fn clear(&self) {
+        self.replace(FaultSpec {
+            fault: Fault::None,
+            times: None,
+        });
+    }
+
+    fn replace(&self, spec: FaultSpec) {
+        self.tx.send_replace(active(spec));
+        self.generation.send_modify(|g| *g += 1);
+    }
+
+    /// Fires whenever the fault mode is set or cleared.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    pub fn refusing(&self) -> bool {
+        self.tx.borrow().spec.fault == Fault::Refuse
+    }
+
+    pub fn current(&self) -> Json {
+        let a = self.tx.borrow().clone();
+        let mut j = serde_json::to_value(&a.spec).unwrap_or_else(|_| json!({}));
+        if a.spec.times.is_some() {
+            j["remaining"] = json!(a.remaining.load(Ordering::Relaxed));
+        }
+        j
+    }
+
+    /// The fault to apply to one request, using up one of `times`.
+    fn take(&self) -> Fault {
+        let a = self.tx.borrow().clone();
+        if a.spec.times.is_some() {
+            let used = a
+                .remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            if used.is_err() {
+                return Fault::None;
+            }
+        }
+        a.spec.fault.clone()
+    }
+}
+
+#[derive(Clone)]
+pub struct FaultLayer {
+    pub faults: Arc<Faults>,
+    /// gRPC carries its status in headers and trailers, not the HTTP status.
+    pub grpc: bool,
+}
+
+/// Request level faults. `refuse` is handled by the accept loop.
+pub async fn inject(State(l): State<FaultLayer>, req: Request, next: Next) -> Response {
+    match l.faults.take() {
+        Fault::None | Fault::Refuse => next.run(req).await,
+        Fault::Hang => {
+            // The accept loop drops every connection when the mode changes,
+            // which is what ends this request.
+            let mut rx = l.faults.subscribe();
+            let _ = rx.changed().await;
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Fault::Slow { delay_ms } => {
+            let resp = next.run(req).await;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            resp
+        }
+        Fault::Close => {
+            let chunks: [Result<Bytes, std::io::Error>; 2] = [
+                Ok(Bytes::from_static(&[0; 8])),
+                Err(std::io::Error::other("fault: close mid-response")),
+            ];
+            let mut resp = Response::new(Body::from_stream(futures_util::stream::iter(chunks)));
+            let headers = resp.headers_mut();
+            if l.grpc {
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/grpc"),
+                );
+            } else {
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-protobuf"),
+                );
+                headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("1024"));
+            }
+            resp
+        }
+        Fault::Status {
+            status,
+            retry_after_s,
+        } => {
+            let message = format!("fault: status {status}");
+            if l.grpc {
+                let code = if status == 429 {
+                    tonic::Code::ResourceExhausted
+                } else {
+                    tonic::Code::Unavailable
+                };
+                let st = match retry_after_s {
+                    Some(s) => {
+                        let details = RpcStatus::new(code as i32, message.clone())
+                            .with_retry_after(s)
+                            .encode_to_vec();
+                        tonic::Status::with_details(code, message, details.into())
+                    }
+                    None => tonic::Status::new(code, message),
+                };
+                let (parts, body) = st.into_http::<tonic::body::Body>().into_parts();
+                return Response::from_parts(parts, Body::new(body));
+            }
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+            let mut st = RpcStatus::new(if status == 429 { 8 } else { 14 }, message);
+            if let Some(s) = retry_after_s {
+                st = st.with_retry_after(s);
+            }
+            let mut resp = (code, st.encode_to_vec()).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-protobuf"),
+            );
+            if let Some(s) = retry_after_s {
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from(s));
+            }
+            resp
+        }
+        Fault::Redirect { location, status } => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::TEMPORARY_REDIRECT);
+            let mut resp = code.into_response();
+            if let Ok(v) = HeaderValue::from_str(&location) {
+                resp.headers_mut().insert(header::LOCATION, v);
+            }
+            resp
+        }
+    }
+}

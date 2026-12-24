@@ -1,0 +1,28 @@
+[package]
+name = "otelmini"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
+futures-util = "0.3.34"
+humantime = "2.4.0"
+hyper = "1.13.1"
+hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "service"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "logs", "metrics", "trace", "with-serde"] }
+prost = "0.14.6"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync"] }
+tonic = { version = "0.14.11", features = ["gzip"] }
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["json"] }
+
+[dev-dependencies]
+flate2 = "1.1.11"
+reqwest = { version = "0.13.5", default-features = false }

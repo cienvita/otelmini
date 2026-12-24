@@ -1,0 +1,460 @@
+//! Query parameters, record filters and the aggregations the JSON API
+//! serves: trace summaries, metric series and histogram quantiles.
+
+use crate::model::*;
+use serde_json::{Value as Json, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Default)]
+pub struct Params {
+    pub service: Option<String>,
+    pub since: Option<u64>,
+    pub until: Option<u64>,
+    pub attrs: Vec<(String, String)>,
+    pub resource: Vec<(String, String)>,
+    pub limit: Option<usize>,
+    pub severity: Option<i32>,
+    pub q: Option<String>,
+    pub trace_id: Option<String>,
+    pub span_id: Option<String>,
+    pub name: Option<String>,
+    pub status: Option<String>,
+    pub kind: Option<String>,
+    pub quantiles: Vec<f64>,
+    pub points: Option<usize>,
+    pub signal: Option<String>,
+    pub count: Option<usize>,
+    pub timeout: Option<Duration>,
+    pub within: Option<Duration>,
+}
+
+fn key_value(v: &str) -> Result<(String, String), String> {
+    v.split_once('=')
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .ok_or_else(|| format!("expected key=value, got '{v}'"))
+}
+
+fn duration(v: &str) -> Result<Duration, String> {
+    humantime::parse_duration(v).map_err(|e| format!("bad duration '{v}': {e}"))
+}
+
+/// An RFC 3339 time, or a duration meaning that long ago.
+fn time(v: &str) -> Result<u64, String> {
+    let t = if let Ok(d) = humantime::parse_duration(v) {
+        SystemTime::now().checked_sub(d)
+    } else {
+        humantime::parse_rfc3339_weak(v).ok()
+    };
+    t.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .ok_or_else(|| format!("bad time '{v}': expected RFC 3339 or a duration such as 5m"))
+}
+
+fn number<T: std::str::FromStr>(k: &str, v: &str) -> Result<T, String> {
+    v.parse()
+        .map_err(|_| format!("bad value '{v}' for '{k}': expected a number"))
+}
+
+impl Params {
+    /// Parses a query string. A parameter the endpoint does not take is an
+    /// error, so a misspelled filter cannot silently match everything.
+    pub fn parse(pairs: Vec<(String, String)>, allowed: &[&str]) -> Result<Params, String> {
+        let mut p = Params::default();
+        for (k, v) in pairs {
+            if !allowed.contains(&k.as_str()) {
+                return Err(format!(
+                    "unknown parameter '{k}', expected one of: {}",
+                    allowed.join(", ")
+                ));
+            }
+            match k.as_str() {
+                "service" => p.service = Some(v),
+                "since" => p.since = Some(time(&v)?),
+                "until" => p.until = Some(time(&v)?),
+                "attr" => p.attrs.push(key_value(&v)?),
+                "resource" => p.resource.push(key_value(&v)?),
+                "limit" => p.limit = Some(number(&k, &v)?),
+                "severity" => {
+                    p.severity = Some(match severity_from_name(&v) {
+                        Some(n) => n,
+                        None => number(&k, &v)?,
+                    })
+                }
+                "q" => p.q = Some(v.to_lowercase()),
+                "trace_id" => p.trace_id = Some(v.to_lowercase()),
+                "span_id" => p.span_id = Some(v.to_lowercase()),
+                "name" => p.name = Some(v),
+                "status" => {
+                    if !["unset", "ok", "error"].contains(&v.as_str()) {
+                        return Err(format!("bad status '{v}': expected unset, ok or error"));
+                    }
+                    p.status = Some(v)
+                }
+                "kind" => p.kind = Some(v.to_lowercase()),
+                "quantile" => {
+                    for part in v.split(',') {
+                        let q: f64 = number(&k, part.trim())?;
+                        if !(0.0..=1.0).contains(&q) {
+                            return Err(format!("quantile {q} is outside 0..1"));
+                        }
+                        p.quantiles.push(q);
+                    }
+                }
+                "points" => p.points = Some(number(&k, &v)?),
+                "signal" => p.signal = Some(v),
+                "count" => p.count = Some(number(&k, &v)?),
+                "timeout" => p.timeout = Some(duration(&v)?),
+                "within" => p.within = Some(duration(&v)?),
+                other => return Err(format!("parameter '{other}' is not handled")),
+            }
+        }
+        Ok(p)
+    }
+
+    fn base(&self, res: &Resource, attrs: &Attrs, time_ns: u64) -> bool {
+        let eq = |set: &Attrs, want: &[(String, String)]| {
+            want.iter()
+                .all(|(k, v)| attr_get(set, k).is_some_and(|a| a.as_text() == *v))
+        };
+        self.service.as_ref().is_none_or(|s| *s == res.service)
+            && self.since.is_none_or(|t| time_ns >= t)
+            && self.until.is_none_or(|t| time_ns <= t)
+            && eq(attrs, &self.attrs)
+            && eq(&res.attributes, &self.resource)
+    }
+
+    pub fn log(&self, l: &LogEntry) -> bool {
+        self.base(&l.resource, &l.attributes, l.effective_time())
+            && self.severity.is_none_or(|s| l.effective_severity() >= s)
+            && self.trace_id.as_ref().is_none_or(|t| *t == l.trace_id)
+            && self.span_id.as_ref().is_none_or(|s| *s == l.span_id)
+            && self
+                .q
+                .as_ref()
+                .is_none_or(|q| l.body.as_text().to_lowercase().contains(q))
+    }
+
+    pub fn point(&self, p: &MetricPoint) -> bool {
+        self.base(&p.resource, &p.attributes, p.effective_time())
+            && self.name.as_ref().is_none_or(|n| *n == p.name)
+    }
+
+    pub fn span(&self, s: &SpanEntry) -> bool {
+        self.base(&s.resource, &s.attributes, s.start_ns)
+            && self.name.as_ref().is_none_or(|n| *n == s.name)
+            && self.trace_id.as_ref().is_none_or(|t| *t == s.trace_id)
+            && self.span_id.as_ref().is_none_or(|i| *i == s.span_id)
+            && self.kind.as_ref().is_none_or(|k| k == s.kind)
+            && self
+                .status
+                .as_ref()
+                .is_none_or(|st| st == s.status.as_str())
+    }
+}
+
+/// A quantile estimate from `(lower, upper, count)` buckets in ascending
+/// order, interpolating linearly inside the bucket the rank falls in.
+pub fn quantile(buckets: &[(f64, f64, u64)], q: f64) -> Option<f64> {
+    let total: u64 = buckets.iter().map(|b| b.2).sum();
+    if total == 0 {
+        return None;
+    }
+    let rank = q * total as f64;
+    let mut seen = 0u64;
+    let mut last = None;
+    for &(lower, upper, count) in buckets {
+        if count == 0 {
+            continue;
+        }
+        last = Some((lower, upper));
+        if (seen + count) as f64 >= rank {
+            if lower.is_infinite() {
+                return Some(upper);
+            }
+            if upper.is_infinite() {
+                return Some(lower);
+            }
+            let into = (rank - seen as f64).max(0.0) / count as f64;
+            return Some(lower + (upper - lower) * into);
+        }
+        seen += count;
+    }
+    last.map(|(lower, upper)| if upper.is_finite() { upper } else { lower })
+}
+
+fn exp_bucket_list(scale: i32, b: &ExpBuckets) -> Vec<(f64, f64, u64)> {
+    let base = 2f64.powf(2f64.powi(-scale));
+    b.counts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let index = b.offset as f64 + i as f64;
+            (base.powf(index), base.powf(index + 1.0), *c)
+        })
+        .collect()
+}
+
+/// Quantile estimate for a histogram point, clamped to min and max when
+/// the sender reported them. None for the other point kinds.
+pub fn point_quantile(data: &PointData, q: f64) -> Option<f64> {
+    let (buckets, min, max) = match data {
+        PointData::Histogram {
+            bounds,
+            counts,
+            min,
+            max,
+            ..
+        } => {
+            let mut buckets = Vec::with_capacity(counts.len());
+            for (i, c) in counts.iter().enumerate() {
+                let lower = if i == 0 {
+                    min.unwrap_or(f64::NEG_INFINITY)
+                } else {
+                    bounds.get(i - 1).copied().unwrap_or(f64::INFINITY)
+                };
+                let upper = bounds
+                    .get(i)
+                    .copied()
+                    .unwrap_or(max.unwrap_or(f64::INFINITY));
+                buckets.push((lower, upper, *c));
+            }
+            (buckets, *min, *max)
+        }
+        PointData::ExpHistogram {
+            scale,
+            zero_count,
+            positive,
+            negative,
+            min,
+            max,
+            ..
+        } => {
+            let mut buckets: Vec<(f64, f64, u64)> = exp_bucket_list(*scale, negative)
+                .into_iter()
+                .rev()
+                .map(|(lower, upper, c)| (-upper, -lower, c))
+                .collect();
+            buckets.push((0.0, 0.0, *zero_count));
+            buckets.extend(exp_bucket_list(*scale, positive));
+            (buckets, *min, *max)
+        }
+        _ => return None,
+    };
+    let mut v = quantile(&buckets, q)?;
+    if let Some(min) = min {
+        v = v.max(min);
+    }
+    if let Some(max) = max {
+        v = v.min(max);
+    }
+    Some(v)
+}
+
+/// One entry per trace, newest first, built from every span given.
+pub fn trace_summaries(spans: &[Arc<SpanEntry>]) -> Vec<Json> {
+    let mut by_trace: HashMap<&str, Vec<&Arc<SpanEntry>>> = HashMap::new();
+    for s in spans {
+        by_trace.entry(&s.trace_id).or_default().push(s);
+    }
+    let mut out: Vec<(u64, Json)> = by_trace
+        .into_iter()
+        .map(|(trace_id, spans)| {
+            let start = spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
+            let end = spans.iter().map(|s| s.end_ns).max().unwrap_or(0);
+            // The root may not have arrived yet, or may have been evicted.
+            let root = spans
+                .iter()
+                .find(|s| s.parent_span_id.is_empty())
+                .or_else(|| spans.iter().min_by_key(|s| s.start_ns));
+            let errors = spans
+                .iter()
+                .filter(|s| s.status == SpanStatus::Error)
+                .count();
+            let status = if errors > 0 {
+                "error"
+            } else {
+                root.map(|r| r.status.as_str()).unwrap_or("unset")
+            };
+            let services: BTreeSet<&str> =
+                spans.iter().map(|s| s.resource.service.as_str()).collect();
+            let summary = json!({
+                "trace_id": trace_id,
+                "root_name": root.map(|r| r.name.as_str()),
+                "root_service": root.map(|r| r.resource.service.as_str()),
+                "has_root": spans.iter().any(|s| s.parent_span_id.is_empty()),
+                "services": services,
+                "span_count": spans.len(),
+                "error_count": errors,
+                "start": time_json(start),
+                "end": time_json(end),
+                "duration_ms": duration_ms(start, end),
+                "status": status,
+            });
+            (start, summary)
+        })
+        .collect();
+    out.sort_by_key(|t| std::cmp::Reverse(t.0));
+    out.into_iter().map(|(_, j)| j).collect()
+}
+
+/// Metric names per service, with what kind each is and how much is stored.
+pub fn metric_list(points: &[Arc<MetricPoint>]) -> Vec<Json> {
+    struct Agg<'a> {
+        last: &'a MetricPoint,
+        series: BTreeSet<&'a str>,
+        points: usize,
+    }
+    let mut by_metric: BTreeMap<(&str, &str), Agg> = BTreeMap::new();
+    for p in points {
+        let a = by_metric
+            .entry((&p.resource.service, &p.name))
+            .or_insert(Agg {
+                last: p,
+                series: BTreeSet::new(),
+                points: 0,
+            });
+        a.last = p;
+        a.series.insert(&p.attr_key);
+        a.points += 1;
+    }
+    by_metric
+        .into_iter()
+        .map(|((service, name), a)| {
+            json!({
+                "service": service,
+                "name": name,
+                "kind": a.last.kind.as_str(),
+                "unit": a.last.unit,
+                "description": a.last.description,
+                "temporality": a.last.temporality,
+                "monotonic": a.last.monotonic,
+                "series": a.series.len(),
+                "points": a.points,
+                "last_time": time_json(a.last.effective_time()),
+            })
+        })
+        .collect()
+}
+
+/// Points grouped into series by service, metric name and attribute set.
+/// Each series carries its latest point and up to `max_points` recent ones.
+pub fn series_list(points: &[Arc<MetricPoint>], quantiles: &[f64], max_points: usize) -> Vec<Json> {
+    let mut by_series: BTreeMap<(&str, &str, &str), Vec<&MetricPoint>> = BTreeMap::new();
+    for p in points {
+        by_series
+            .entry((&p.resource.service, &p.name, &p.attr_key))
+            .or_default()
+            .push(p);
+    }
+    by_series
+        .into_values()
+        .map(|pts| {
+            let latest = pts[pts.len() - 1];
+            // A cumulative series that restarts reports a new start time.
+            let resets = pts
+                .windows(2)
+                .filter(|w| w[0].start_ns != 0 && w[1].start_ns > w[0].start_ns)
+                .count();
+            let tail = &pts[pts.len().saturating_sub(max_points)..];
+            json!({
+                "service": latest.resource.service,
+                "name": latest.name,
+                "kind": latest.kind.as_str(),
+                "unit": latest.unit,
+                "temporality": latest.temporality,
+                "monotonic": latest.monotonic,
+                "attributes": attrs_json(&latest.attributes),
+                "resource": attrs_json(&latest.resource.attributes),
+                "scope": latest.scope.name,
+                "point_count": pts.len(),
+                "resets": if latest.temporality == Some("cumulative") { json!(resets) } else { Json::Null },
+                "latest": latest.to_json(quantiles),
+                "points": tail.iter().map(|p| p.to_json(quantiles)).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn quantile_interpolates_inside_bucket() {
+        let buckets = [(0.0, 10.0, 10), (10.0, 20.0, 10)];
+        assert!(close(quantile(&buckets, 0.5).unwrap(), 10.0));
+        assert!(close(quantile(&buckets, 0.75).unwrap(), 15.0));
+        assert!(close(quantile(&buckets, 1.0).unwrap(), 20.0));
+        assert!(quantile(&[(0.0, 1.0, 0)], 0.5).is_none());
+    }
+
+    #[test]
+    fn explicit_histogram_uses_min_and_max_for_open_buckets() {
+        let h = PointData::Histogram {
+            count: 4,
+            sum: Some(0.0),
+            min: Some(1.0),
+            max: Some(50.0),
+            bounds: vec![10.0, 20.0],
+            counts: vec![2, 0, 2],
+        };
+        // Rank 4 of 4 lands at the top of (20, max].
+        assert!(close(point_quantile(&h, 1.0).unwrap(), 50.0));
+        // Rank 1 of 4 is halfway through (min, 10].
+        assert!(close(point_quantile(&h, 0.25).unwrap(), 5.5));
+    }
+
+    #[test]
+    fn explicit_histogram_without_max_falls_back_to_last_bound() {
+        let h = PointData::Histogram {
+            count: 2,
+            sum: None,
+            min: None,
+            max: None,
+            bounds: vec![10.0],
+            counts: vec![0, 2],
+        };
+        assert!(close(point_quantile(&h, 0.99).unwrap(), 10.0));
+    }
+
+    #[test]
+    fn exponential_histogram_buckets_are_powers_of_the_base() {
+        // Scale 0 means base 2: offset 0 covers (1,2], then (2,4], (4,8].
+        let h = PointData::ExpHistogram {
+            count: 4,
+            sum: None,
+            min: None,
+            max: None,
+            scale: 0,
+            zero_count: 0,
+            zero_threshold: 0.0,
+            positive: ExpBuckets {
+                offset: 0,
+                counts: vec![1, 1, 2],
+            },
+            negative: ExpBuckets::default(),
+        };
+        assert!(close(point_quantile(&h, 0.5).unwrap(), 4.0));
+        assert!(close(point_quantile(&h, 0.75).unwrap(), 6.0));
+    }
+
+    #[test]
+    fn unknown_parameter_is_rejected() {
+        let err = Params::parse(vec![("servce".into(), "a".into())], &["service"]).unwrap_err();
+        assert!(err.contains("unknown parameter 'servce'"), "{err}");
+    }
+
+    #[test]
+    fn severity_accepts_names_and_numbers() {
+        let p = Params::parse(vec![("severity".into(), "warn".into())], &["severity"]).unwrap();
+        assert_eq!(p.severity, Some(13));
+        let p = Params::parse(vec![("severity".into(), "17".into())], &["severity"]).unwrap();
+        assert_eq!(p.severity, Some(17));
+    }
+}
