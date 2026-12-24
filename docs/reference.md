@@ -58,6 +58,7 @@ Filters, where they apply:
 | `attr=key=value` | Record attribute equals. Repeatable |
 | `resource=key=value` | Resource attribute equals. Repeatable |
 | `limit` | Most recent N. Default 100 |
+| `after_seq` | Only records stored after this sequence number |
 | `severity` | Logs: at least this level, as a name (`warn`) or number |
 | `q` | Logs: body contains, case insensitive |
 | `trace_id`, `span_id` | Logs and spans |
@@ -66,6 +67,10 @@ Filters, where they apply:
 | `quantile` | Series: comma separated, default `0.5,0.95,0.99` |
 | `points` | Series: recent points per series. Default 100, 0 for latest only |
 | `within` | Services: adds `active`, true if seen within this duration |
+
+`/api/logs` and `/api/spans` return `last_seq`, and `/api/stats` returns
+the newest sequence number overall. Pass either back as `after_seq` to see
+only what arrived since, without a reset. `/api/wait` takes it too.
 
 `/api/traces` lists a trace when any of its spans matches the filters.
 `status` there applies to the whole trace, which is `error` if any span

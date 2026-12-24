@@ -292,6 +292,7 @@ impl Store {
         }
         json!({
             "uptime_s": self.started.elapsed().as_secs(),
+            "last_seq": g.seq,
             "stored": {
                 "logs": g.logs.len(),
                 "metric_points": g.points.len(),

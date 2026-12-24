@@ -28,6 +28,7 @@ pub struct Params {
     pub count: Option<usize>,
     pub timeout: Option<Duration>,
     pub within: Option<Duration>,
+    pub after_seq: Option<u64>,
 }
 
 fn key_value(v: &str) -> Result<(String, String), String> {
@@ -107,18 +108,20 @@ impl Params {
                 "count" => p.count = Some(number(&k, &v)?),
                 "timeout" => p.timeout = Some(duration(&v)?),
                 "within" => p.within = Some(duration(&v)?),
+                "after_seq" => p.after_seq = Some(number(&k, &v)?),
                 other => return Err(format!("parameter '{other}' is not handled")),
             }
         }
         Ok(p)
     }
 
-    fn base(&self, res: &Resource, attrs: &Attrs, time_ns: u64) -> bool {
+    fn base(&self, seq: u64, res: &Resource, attrs: &Attrs, time_ns: u64) -> bool {
         let eq = |set: &Attrs, want: &[(String, String)]| {
             want.iter()
                 .all(|(k, v)| attr_get(set, k).is_some_and(|a| a.as_text() == *v))
         };
-        self.service.as_ref().is_none_or(|s| *s == res.service)
+        self.after_seq.is_none_or(|a| seq > a)
+            && self.service.as_ref().is_none_or(|s| *s == res.service)
             && self.since.is_none_or(|t| time_ns >= t)
             && self.until.is_none_or(|t| time_ns <= t)
             && eq(attrs, &self.attrs)
@@ -126,7 +129,7 @@ impl Params {
     }
 
     pub fn log(&self, l: &LogEntry) -> bool {
-        self.base(&l.resource, &l.attributes, l.effective_time())
+        self.base(l.seq, &l.resource, &l.attributes, l.effective_time())
             && self.severity.is_none_or(|s| l.effective_severity() >= s)
             && self.trace_id.as_ref().is_none_or(|t| *t == l.trace_id)
             && self.span_id.as_ref().is_none_or(|s| *s == l.span_id)
@@ -137,12 +140,12 @@ impl Params {
     }
 
     pub fn point(&self, p: &MetricPoint) -> bool {
-        self.base(&p.resource, &p.attributes, p.effective_time())
+        self.base(p.seq, &p.resource, &p.attributes, p.effective_time())
             && self.name.as_ref().is_none_or(|n| *n == p.name)
     }
 
     pub fn span(&self, s: &SpanEntry) -> bool {
-        self.base(&s.resource, &s.attributes, s.start_ns)
+        self.base(s.seq, &s.resource, &s.attributes, s.start_ns)
             && self.name.as_ref().is_none_or(|n| *n == s.name)
             && self.trace_id.as_ref().is_none_or(|t| *t == s.trace_id)
             && self.span_id.as_ref().is_none_or(|i| *i == s.span_id)

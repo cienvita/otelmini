@@ -174,6 +174,20 @@ async fn http_protobuf_logs_can_be_filtered() {
     );
     assert_eq!(api(&r, "/api/logs?limit=1").await["returned"], 1);
 
+    // The cursor from one call selects only what arrived after it.
+    let cursor = api(&r, "/api/logs").await["last_seq"].as_u64().unwrap();
+    assert_eq!(api(&r, "/api/stats").await["last_seq"], cursor);
+    let after = format!("/api/logs?after_seq={cursor}");
+    assert_eq!(api(&r, &after).await["total"], 0);
+    post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(api(&r, &after).await["total"], 3);
+    let waited = api(
+        &r,
+        &format!("/api/wait?signal=logs&after_seq={cursor}&count=3&timeout=1s"),
+    )
+    .await;
+    assert_eq!(waited["matched"], true);
+
     let bad = client()
         .get(format!("http://{}/api/logs?servce=api", r.api))
         .send()

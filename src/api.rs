@@ -13,13 +13,39 @@ use std::sync::Arc;
 pub type Pairs = Query<Vec<(String, String)>>;
 
 pub const LOG_PARAMS: &[&str] = &[
-    "service", "severity", "since", "until", "attr", "resource", "q", "trace_id", "span_id",
+    "service",
+    "severity",
+    "since",
+    "until",
+    "attr",
+    "resource",
+    "q",
+    "trace_id",
+    "span_id",
+    "after_seq",
 ];
 pub const SPAN_PARAMS: &[&str] = &[
-    "service", "name", "kind", "status", "since", "until", "attr", "resource", "trace_id",
+    "service",
+    "name",
+    "kind",
+    "status",
+    "since",
+    "until",
+    "attr",
+    "resource",
+    "trace_id",
     "span_id",
+    "after_seq",
 ];
-pub const POINT_PARAMS: &[&str] = &["service", "name", "since", "until", "attr", "resource"];
+pub const POINT_PARAMS: &[&str] = &[
+    "service",
+    "name",
+    "since",
+    "until",
+    "attr",
+    "resource",
+    "after_seq",
+];
 
 const DEFAULT_LIMIT: usize = 100;
 
@@ -43,7 +69,10 @@ fn page(items: Vec<Value>, limit: Option<usize>) -> Response {
         .into_iter()
         .skip(total.saturating_sub(limit))
         .collect();
-    Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
+    // A cursor for the next call: pass it back as after_seq.
+    let last_seq = items.last().map(|i| i["seq"].clone());
+    Json(json!({ "total": total, "returned": items.len(), "last_seq": last_seq, "items": items }))
+        .into_response()
 }
 
 async fn health() -> Json<Value> {
