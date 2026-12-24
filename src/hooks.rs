@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Longest `/api/wait` timeout. It also keeps the deadline arithmetic
+/// from overflowing on an absurd value.
+const MAX_WAIT: Duration = Duration::from_secs(3600);
+
 async fn get_fault(State(app): State<Arc<App>>) -> Json<Value> {
     Json(app.faults.current())
 }
@@ -79,7 +83,7 @@ async fn wait(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
         Err(r) => return r,
     };
     let want = p.count.unwrap_or(1);
-    let timeout = p.timeout.unwrap_or(Duration::from_secs(10));
+    let timeout = p.timeout.unwrap_or(Duration::from_secs(10)).min(MAX_WAIT);
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
     // Subscribing before the first count means an insert between the
@@ -87,9 +91,9 @@ async fn wait(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let mut changed = app.store.subscribe();
     loop {
         let have = match signal.as_str() {
-            "logs" => app.store.logs(|l| p.log(l)).len(),
-            "metrics" => app.store.points(|m| p.point(m)).len(),
-            _ => app.store.spans(|s| p.span(s)).len(),
+            "logs" => app.store.count_logs(|l| p.log(l)),
+            "metrics" => app.store.count_points(|m| p.point(m)),
+            _ => app.store.count_spans(|s| p.span(s)),
         };
         let body = |matched: bool| {
             Json(json!({

@@ -61,16 +61,25 @@ pub fn parse(pairs: Vec<(String, String)>, allowed: &[&str]) -> Result<Params, R
     Params::parse(pairs, allowed).map_err(|e| error(StatusCode::BAD_REQUEST, e))
 }
 
-/// The most recent `limit` of `items`, oldest first.
-fn page(items: Vec<Value>, limit: Option<usize>) -> Response {
+/// One page of `items`, oldest first. Without `after_seq` it is the most
+/// recent `limit`. With it, it is the oldest `limit` after the cursor, so
+/// a reader that passes `last_seq` back as `after_seq` misses nothing.
+fn page<T>(
+    items: &[Arc<T>],
+    p: &Params,
+    seq: impl Fn(&T) -> u64,
+    to_json: impl Fn(&T) -> Value,
+) -> Response {
     let total = items.len();
-    let limit = limit.unwrap_or(DEFAULT_LIMIT);
-    let items: Vec<Value> = items
-        .into_iter()
-        .skip(total.saturating_sub(limit))
-        .collect();
-    // A cursor for the next call: pass it back as after_seq.
-    let last_seq = items.last().map(|i| i["seq"].clone());
+    let limit = p.limit.unwrap_or(DEFAULT_LIMIT).min(total);
+    let shown = if p.after_seq.is_some() {
+        &items[..limit]
+    } else {
+        &items[total - limit..]
+    };
+    // An empty page hands the cursor back unchanged.
+    let last_seq = shown.last().map(|i| seq(i)).or(p.after_seq);
+    let items: Vec<Value> = shown.iter().map(|i| to_json(i)).collect();
     Json(json!({ "total": total, "returned": items.len(), "last_seq": last_seq, "items": items }))
         .into_response()
 }
@@ -100,7 +109,7 @@ async fn logs(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
         Err(r) => return r,
     };
     let items = app.store.logs(|l| p.log(l));
-    page(items.iter().map(|l| l.to_json()).collect(), p.limit)
+    page(&items, &p, |l| l.seq, |l| l.to_json())
 }
 
 async fn spans(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
@@ -109,7 +118,7 @@ async fn spans(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
         Err(r) => return r,
     };
     let items = app.store.spans(|s| p.span(s));
-    page(items.iter().map(|s| s.to_json()).collect(), p.limit)
+    page(&items, &p, |s| s.seq, |s| s.to_json())
 }
 
 /// Traces that have at least one span matching the filters, newest first.

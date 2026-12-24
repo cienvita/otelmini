@@ -291,6 +291,18 @@ impl Store {
             .collect()
     }
 
+    pub fn count_logs(&self, keep: impl Fn(&LogEntry) -> bool) -> usize {
+        self.lock().logs.iter().filter(|r| keep(r)).count()
+    }
+
+    pub fn count_points(&self, keep: impl Fn(&MetricPoint) -> bool) -> usize {
+        self.lock().points.iter().filter(|r| keep(r)).count()
+    }
+
+    pub fn count_spans(&self, keep: impl Fn(&SpanEntry) -> bool) -> usize {
+        self.lock().spans.iter().filter(|r| keep(r)).count()
+    }
+
     /// Drops stored records, counters and last-seen times, and empties the
     /// JSON Lines files.
     pub fn reset(&self) {
