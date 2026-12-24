@@ -15,13 +15,20 @@ optional `Content-Encoding: gzip`. OTLP/gRPC takes gzip as well.
 | Unsupported content type or encoding | 415 | - |
 | Body over a size limit | 413 | RESOURCE_EXHAUSTED or OUT_OF_RANGE |
 
+An HTTP error carries a `google.rpc.Status` body in the encoding of the
+request.
+
 Records refused inside an otherwise good request: spans without a 16 byte
 trace id and 8 byte span id, log records whose ids have the wrong length,
 and metrics with an empty name. Each refused request and each partial
 refusal writes a log line with the reason.
 
 Size limits are `--max-body-bytes` for the body as sent and
-`--max-decompressed-bytes` for the body after gzip.
+`--max-decompressed-bytes` for the body after gzip. Over gRPC a gzip
+message is held to the decompressed limit only.
+
+In OTLP/JSON a non-finite double written as a string (`"NaN"`,
+`"Infinity"`) is not accepted and fails the whole request with 400.
 
 All five metric point kinds are stored: sum, gauge, histogram, exponential
 histogram and summary, with exemplars.
@@ -66,7 +73,7 @@ take is a 400, so a misspelled filter cannot match everything.
 | `/api/traces` | One summary per trace, newest first: root, services, span count, duration, status |
 | `/api/traces/{trace_id}` | The summary and every span of one trace |
 | `/api/metrics` | Metric names per service, with kind, unit and series count |
-| `/api/series` | Series of a metric by attribute set: latest point and recent points |
+| `/api/series` | Series of a metric: latest point and recent points |
 | `/api/services` | Last-seen time and record counts per `service.name` |
 | `/api/stats` | Counters per signal and per sender address, stored counts, fault mode |
 | `/healthz`, `/readyz` | 200 when up |
@@ -76,10 +83,10 @@ Filters, where they apply:
 | Parameter | Meaning |
 | --- | --- |
 | `service` | `service.name` equals |
-| `since`, `until` | RFC 3339 time, or a duration such as `5m` meaning that long ago |
+| `since`, `until` | RFC 3339 time in UTC (ending in `Z`), or a duration such as `5m` meaning that long ago |
 | `attr=key=value` | Record attribute equals. Repeatable |
 | `resource=key=value` | Resource attribute equals. Repeatable |
-| `limit` | Most recent N. Default 100 |
+| `limit` | Most recent N, or with `after_seq` the first N after it. Default 100 |
 | `after_seq` | Only records stored after this sequence number |
 | `severity` | Logs: at least this level, as a name (`warn`) or number |
 | `q` | Logs: body contains, case insensitive |
@@ -92,11 +99,19 @@ Filters, where they apply:
 
 `/api/logs` and `/api/spans` return `last_seq`, and `/api/stats` returns
 the newest sequence number overall. Pass either back as `after_seq` to see
-only what arrived since, without a reset. `/api/wait` takes it too.
+only what arrived since, without a reset. `/api/wait` takes it too. With
+`after_seq` a page starts right after the cursor, so repeating the call
+with each `last_seq` reads everything in order; `total` larger than
+`returned` means there is more. An empty page returns the cursor it was
+given.
 
 `/api/traces` lists a trace when any of its spans matches the filters.
 `status` there applies to the whole trace, which is `error` if any span
 is.
+
+A series is one metric name from one resource and scope with one
+attribute set, so two instances of a service that differ in a resource
+attribute such as `service.instance.id` are separate series.
 
 Histogram and exponential histogram points carry `count`, `sum` and a
 `quantiles` object estimated by linear interpolation inside the bucket.
@@ -118,7 +133,7 @@ Examples:
     GET /api/wait?signal=logs&count=3&timeout=10s&service=api&severity=error
 
 Returns 200 as soon as `count` stored records match, or 408 after
-`timeout` (default 10s). `signal` is `logs`, `traces` (counts spans) or
+`timeout` (default 10s, at most 1h). `signal` is `logs`, `traces` (counts spans) or
 `metrics` (counts data points), and the filters are those of the matching
 query endpoint. `curl -f` turns the 408 into a non-zero exit.
 
@@ -161,6 +176,6 @@ flight at that moment fails.
 `compressed_requests` counts requests that arrived gzip compressed, which
 shows whether a sender's compression setting took effect.
 
-A gRPC request that tonic refuses before the service runs (undecodable or
-over the size limit) is counted as a rejected request with 0 bytes,
+A gRPC request refused for being undecodable or over a size limit is
+counted as a rejected request with 0 bytes,
 because the body size is not available at that point.
