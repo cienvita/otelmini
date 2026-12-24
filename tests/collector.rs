@@ -1,0 +1,807 @@
+//! End to end tests: start the collector on free ports, send it OTLP the
+//! way an SDK would, and assert through the JSON API.
+
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTraceServiceRequest, ExportTraceServiceResponse,
+};
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use opentelemetry_proto::tonic::metrics::v1 as pm;
+use opentelemetry_proto::tonic::resource::v1::Resource;
+use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+use otelmini::{Config, Limits, Running};
+use prost::Message;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::time::{Duration, Instant};
+use tonic::codec::CompressionEncoding;
+
+const PROTOBUF: &str = "application/x-protobuf";
+
+async fn start_with(limits: Limits) -> Running {
+    otelmini::start(Config {
+        grpc_port: 0,
+        http_port: 0,
+        api_port: 0,
+        limits,
+        ..Config::default()
+    })
+    .await
+    .expect("collector starts")
+}
+
+async fn start() -> Running {
+    start_with(Config::default().limits).await
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client builds")
+}
+
+async fn api(r: &Running, path: &str) -> Value {
+    let resp = client()
+        .get(format!("http://{}{path}", r.api))
+        .send()
+        .await
+        .expect("api answers");
+    assert!(resp.status().is_success(), "{path}: {}", resp.status());
+    serde_json::from_slice(&resp.bytes().await.expect("api body")).expect("api returns JSON")
+}
+
+async fn set_fault(r: &Running, fault: Value) {
+    let resp = client()
+        .put(format!("http://{}/api/fault", r.api))
+        .body(fault.to_string())
+        .send()
+        .await
+        .expect("api answers");
+    assert!(resp.status().is_success(), "set fault: {}", resp.status());
+}
+
+async fn clear_fault(r: &Running) {
+    client()
+        .delete(format!("http://{}/api/fault", r.api))
+        .send()
+        .await
+        .expect("api answers");
+}
+
+async fn post(r: &Running, path: &str, body: Vec<u8>) -> reqwest::Response {
+    client()
+        .post(format!("http://{}{path}", r.http))
+        .header("content-type", PROTOBUF)
+        .body(body)
+        .send()
+        .await
+        .expect("collector answers")
+}
+
+fn kv(key: &str, value: &str) -> KeyValue {
+    KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(value.to_owned())),
+        }),
+        ..Default::default()
+    }
+}
+
+fn resource(service: &str) -> Option<Resource> {
+    Some(Resource {
+        attributes: vec![kv("service.name", service), kv("deployment", "dev")],
+        ..Default::default()
+    })
+}
+
+fn log(severity: i32, body: &str, attributes: Vec<KeyValue>) -> LogRecord {
+    LogRecord {
+        time_unix_nano: otelmini::model::now_ns(),
+        severity_number: severity,
+        body: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(body.to_owned())),
+        }),
+        attributes,
+        ..Default::default()
+    }
+}
+
+fn logs(service: &str, records: Vec<LogRecord>) -> ExportLogsServiceRequest {
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: resource(service),
+            scope_logs: vec![ScopeLogs {
+                log_records: records,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+}
+
+fn sample_logs() -> ExportLogsServiceRequest {
+    logs(
+        "api",
+        vec![
+            log(9, "server started", vec![]),
+            log(13, "slow query", vec![kv("db", "orders")]),
+            log(17, "db Timeout after 5s", vec![kv("db", "orders")]),
+        ],
+    )
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(data).expect("gzip write");
+    e.finish().expect("gzip finish")
+}
+
+#[tokio::test]
+async fn http_protobuf_logs_can_be_filtered() {
+    let r = start().await;
+    let resp = post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], PROTOBUF);
+    let decoded = ExportLogsServiceResponse::decode(resp.bytes().await.unwrap()).unwrap();
+    assert!(decoded.partial_success.is_none());
+
+    assert_eq!(api(&r, "/api/logs").await["total"], 3);
+    let errors = api(&r, "/api/logs?service=api&severity=error").await;
+    assert_eq!(errors["total"], 1);
+    assert_eq!(errors["items"][0]["body"], "db Timeout after 5s");
+    assert_eq!(errors["items"][0]["severity_text"], "ERROR");
+    assert_eq!(errors["items"][0]["resource"]["deployment"], "dev");
+    assert_eq!(api(&r, "/api/logs?severity=warn").await["total"], 2);
+    assert_eq!(api(&r, "/api/logs?q=timeout").await["total"], 1);
+    assert_eq!(api(&r, "/api/logs?attr=db%3Dorders").await["total"], 2);
+    assert_eq!(
+        api(&r, "/api/logs?resource=deployment%3Dprod").await["total"],
+        0
+    );
+    assert_eq!(api(&r, "/api/logs?service=other").await["total"], 0);
+    assert_eq!(api(&r, "/api/logs?since=1m").await["total"], 3);
+    assert_eq!(
+        api(&r, "/api/logs?until=2000-01-01T00:00:00Z").await["total"],
+        0
+    );
+    assert_eq!(api(&r, "/api/logs?limit=1").await["returned"], 1);
+
+    let bad = client()
+        .get(format!("http://{}/api/logs?servce=api", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+}
+
+#[tokio::test]
+async fn http_gzip_request_is_accepted() {
+    let r = start().await;
+    let resp = client()
+        .post(format!("http://{}/v1/logs", r.http))
+        .header("content-type", PROTOBUF)
+        .header("content-encoding", "gzip")
+        .body(gzip(&sample_logs().encode_to_vec()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(api(&r, "/api/logs").await["total"], 3);
+}
+
+#[tokio::test]
+async fn http_json_traces_can_be_looked_up() {
+    let r = start().await;
+    let trace_id = "0102030405060708090a0b0c0d0e0f10";
+    let body = json!({
+        "resourceSpans": [{
+            "resource": { "attributes": [
+                { "key": "service.name", "value": { "stringValue": "web" } }
+            ]},
+            "scopeSpans": [{
+                "scope": { "name": "http", "version": "1.2" },
+                "spans": [
+                    {
+                        "traceId": trace_id,
+                        "spanId": "0102030405060708",
+                        "name": "GET /orders",
+                        "kind": 2,
+                        "startTimeUnixNano": "1700000000000000000",
+                        "endTimeUnixNano": "1700000000250000000",
+                        "attributes": [
+                            { "key": "http.status", "value": { "intValue": "500" } }
+                        ]
+                    },
+                    {
+                        "traceId": trace_id,
+                        "spanId": "1112131415161718",
+                        "parentSpanId": "0102030405060708",
+                        "name": "SELECT orders",
+                        "kind": 3,
+                        "startTimeUnixNano": "1700000000050000000",
+                        "endTimeUnixNano": "1700000000200000000",
+                        "status": { "code": 2, "message": "connection reset" },
+                        "events": [
+                            { "timeUnixNano": "1700000000190000000", "name": "exception" }
+                        ]
+                    }
+                ]
+            }]
+        }]
+    });
+    let resp = client()
+        .post(format!("http://{}/v1/traces", r.http))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+
+    let trace = api(&r, &format!("/api/traces/{trace_id}")).await;
+    assert_eq!(trace["span_count"], 2);
+    assert_eq!(trace["root_name"], "GET /orders");
+    assert_eq!(trace["status"], "error");
+    assert_eq!(trace["duration_ms"], 250.0);
+    assert_eq!(trace["spans"][0]["kind"], "server");
+    assert_eq!(trace["spans"][0]["attributes"]["http.status"], 500);
+    assert_eq!(trace["spans"][1]["status_message"], "connection reset");
+    assert_eq!(trace["spans"][1]["events"][0]["name"], "exception");
+    assert_eq!(trace["spans"][1]["scope"]["name"], "http");
+
+    let list = api(&r, "/api/traces?service=web").await;
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["trace_id"], trace_id);
+    assert_eq!(api(&r, "/api/traces?status=ok").await["total"], 0);
+    assert_eq!(api(&r, "/api/traces?status=error").await["total"], 1);
+    assert_eq!(api(&r, "/api/spans?kind=client").await["total"], 1);
+
+    let missing = client()
+        .get(format!("http://{}/api/traces/ffff", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+}
+
+fn number_point(value: i64, start: u64, attributes: Vec<KeyValue>) -> pm::NumberDataPoint {
+    pm::NumberDataPoint {
+        attributes,
+        start_time_unix_nano: start,
+        time_unix_nano: otelmini::model::now_ns(),
+        value: Some(pm::number_data_point::Value::AsInt(value)),
+        ..Default::default()
+    }
+}
+
+fn metric(name: &str, data: pm::metric::Data) -> pm::Metric {
+    pm::Metric {
+        name: name.to_owned(),
+        unit: "1".to_owned(),
+        data: Some(data),
+        ..Default::default()
+    }
+}
+
+fn metrics(service: &str, metrics: Vec<pm::Metric>) -> ExportMetricsServiceRequest {
+    ExportMetricsServiceRequest {
+        resource_metrics: vec![pm::ResourceMetrics {
+            resource: resource(service),
+            scope_metrics: vec![pm::ScopeMetrics {
+                metrics,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+}
+
+fn all_five_kinds(requests: i64, start: u64) -> Vec<pm::Metric> {
+    use pm::metric::Data;
+    let now = otelmini::model::now_ns();
+    vec![
+        metric(
+            "requests",
+            Data::Sum(pm::Sum {
+                data_points: vec![
+                    number_point(requests, start, vec![kv("route", "/a")]),
+                    number_point(1, start, vec![kv("route", "/b")]),
+                ],
+                aggregation_temporality: 2,
+                is_monotonic: true,
+            }),
+        ),
+        metric(
+            "queue_depth",
+            Data::Gauge(pm::Gauge {
+                data_points: vec![number_point(7, 0, vec![])],
+            }),
+        ),
+        metric(
+            "latency",
+            Data::Histogram(pm::Histogram {
+                data_points: vec![pm::HistogramDataPoint {
+                    time_unix_nano: now,
+                    count: 4,
+                    sum: Some(60.0),
+                    bucket_counts: vec![2, 0, 2],
+                    explicit_bounds: vec![10.0, 20.0],
+                    min: Some(1.0),
+                    max: Some(50.0),
+                    ..Default::default()
+                }],
+                aggregation_temporality: 1,
+            }),
+        ),
+        metric(
+            "payload_size",
+            Data::ExponentialHistogram(pm::ExponentialHistogram {
+                data_points: vec![pm::ExponentialHistogramDataPoint {
+                    time_unix_nano: now,
+                    count: 4,
+                    scale: 0,
+                    positive: Some(pm::exponential_histogram_data_point::Buckets {
+                        offset: 0,
+                        bucket_counts: vec![1, 1, 2],
+                    }),
+                    ..Default::default()
+                }],
+                aggregation_temporality: 1,
+            }),
+        ),
+        metric(
+            "gc_pause",
+            Data::Summary(pm::Summary {
+                data_points: vec![pm::SummaryDataPoint {
+                    time_unix_nano: now,
+                    count: 3,
+                    sum: 0.5,
+                    quantile_values: vec![pm::summary_data_point::ValueAtQuantile {
+                        quantile: 0.99,
+                        value: 0.3,
+                    }],
+                    ..Default::default()
+                }],
+            }),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn grpc_metrics_of_every_kind_are_stored() {
+    let r = start().await;
+    let mut grpc = MetricsServiceClient::connect(format!("http://{}", r.grpc))
+        .await
+        .unwrap()
+        .send_compressed(CompressionEncoding::Gzip)
+        .accept_compressed(CompressionEncoding::Gzip);
+    grpc.export(metrics("api", all_five_kinds(10, 1_000)))
+        .await
+        .unwrap();
+    // A later start time on a cumulative series is a restart.
+    grpc.export(metrics("api", all_five_kinds(2, 2_000)))
+        .await
+        .unwrap();
+
+    let list = api(&r, "/api/metrics?service=api").await;
+    let kinds: Vec<(String, String)> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["name"].as_str().unwrap().to_owned(),
+                m["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expect = |name: &str, kind: &str| {
+        assert!(
+            kinds.contains(&(name.to_owned(), kind.to_owned())),
+            "{name} should be listed as {kind}: {kinds:?}"
+        );
+    };
+    expect("requests", "sum");
+    expect("queue_depth", "gauge");
+    expect("latency", "histogram");
+    expect("payload_size", "exponential_histogram");
+    expect("gc_pause", "summary");
+
+    let requests = api(&r, "/api/series?name=requests&attr=route%3D/a").await;
+    assert_eq!(requests["total"], 1);
+    let s = &requests["items"][0];
+    assert_eq!(s["temporality"], "cumulative");
+    assert_eq!(s["monotonic"], true);
+    assert_eq!(s["attributes"]["route"], "/a");
+    assert_eq!(s["point_count"], 2);
+    assert_eq!(s["resets"], 1);
+    assert_eq!(s["latest"]["value"], 2);
+    assert_eq!(s["points"][0]["value"], 10);
+    assert_eq!(api(&r, "/api/series?name=requests").await["total"], 2);
+
+    let latency = api(&r, "/api/series?name=latency&quantile=0.25,1&points=0").await;
+    let latest = &latency["items"][0]["latest"];
+    assert_eq!(latest["count"], 4);
+    assert_eq!(latest["sum"], 60.0);
+    assert_eq!(latest["quantiles"]["0.25"], 5.5);
+    assert_eq!(latest["quantiles"]["1"], 50.0);
+    assert_eq!(latency["items"][0]["points"].as_array().unwrap().len(), 0);
+
+    let size = api(&r, "/api/series?name=payload_size&quantile=0.5").await;
+    assert_eq!(size["items"][0]["latest"]["quantiles"]["0.5"], 4.0);
+
+    let gc = api(&r, "/api/series?name=gc_pause").await;
+    assert_eq!(gc["items"][0]["latest"]["quantile_values"][0]["value"], 0.3);
+
+    let stats = api(&r, "/api/stats").await;
+    let total = &stats["signals"]["metrics"]["total"];
+    assert_eq!(total["requests"], 2);
+    assert_eq!(total["records_accepted"], 12);
+    assert_eq!(stats["stored"]["metric_points"], 12);
+}
+
+#[tokio::test]
+async fn grpc_logs_are_stored() {
+    let r = start().await;
+    let mut grpc = LogsServiceClient::connect(format!("http://{}", r.grpc))
+        .await
+        .unwrap();
+    grpc.export(sample_logs()).await.unwrap();
+    assert_eq!(api(&r, "/api/logs?service=api").await["total"], 3);
+
+    let services = api(&r, "/api/services?within=1m").await;
+    assert_eq!(services[0]["service"], "api");
+    assert_eq!(services[0]["active"], true);
+    assert_eq!(services[0]["logs"], 3);
+}
+
+#[tokio::test]
+async fn bad_requests_are_refused_and_counted() {
+    let r = start_with(Limits {
+        max_body_bytes: 1024,
+        max_decompressed_bytes: 4096,
+    })
+    .await;
+
+    let garbage = post(&r, "/v1/logs", vec![0xff; 16]).await;
+    assert_eq!(garbage.status(), 400);
+
+    let wrong_type = client()
+        .post(format!("http://{}/v1/logs", r.http))
+        .header("content-type", "text/plain")
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_type.status(), 415);
+
+    let too_big = post(&r, "/v1/logs", vec![0; 2048]).await;
+    assert_eq!(too_big.status(), 413);
+
+    // Small on the wire, large once decompressed.
+    let bomb = client()
+        .post(format!("http://{}/v1/logs", r.http))
+        .header("content-type", PROTOBUF)
+        .header("content-encoding", "gzip")
+        .body(gzip(&vec![0; 100_000]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bomb.status(), 413);
+
+    let stats = api(&r, "/api/stats").await;
+    let total = &stats["signals"]["logs"]["total"];
+    assert_eq!(total["requests"], 4);
+    assert_eq!(total["rejected_requests"], 4);
+    assert_eq!(total["decode_errors"], 1);
+    assert_eq!(total["records_accepted"], 0);
+    assert_eq!(
+        stats["signals"]["logs"]["senders"]["127.0.0.1"]["requests"],
+        4
+    );
+}
+
+#[tokio::test]
+async fn grpc_request_over_the_size_limit_is_refused_and_counted() {
+    let r = start_with(Limits {
+        max_body_bytes: 1024,
+        max_decompressed_bytes: 64,
+    })
+    .await;
+    let mut grpc = LogsServiceClient::connect(format!("http://{}", r.grpc))
+        .await
+        .unwrap();
+    let err = grpc.export(sample_logs()).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+
+    let stats = api(&r, "/api/stats").await;
+    let total = &stats["signals"]["logs"]["total"];
+    assert_eq!(total["rejected_requests"], 1);
+    assert_eq!(total["decode_errors"], 0);
+    assert_eq!(stats["stored"]["logs"], 0);
+}
+
+#[tokio::test]
+async fn span_with_bad_id_is_a_partial_success() {
+    let r = start().await;
+    let span = |trace_id: Vec<u8>| Span {
+        trace_id,
+        span_id: vec![1; 8],
+        name: "work".to_owned(),
+        ..Default::default()
+    };
+    let req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource("api"),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![span(vec![7; 16]), span(vec![7; 3])],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let resp = post(&r, "/v1/traces", req.encode_to_vec()).await;
+    assert_eq!(resp.status(), 200);
+    let decoded = ExportTraceServiceResponse::decode(resp.bytes().await.unwrap()).unwrap();
+    let partial = decoded.partial_success.expect("partial success is set");
+    assert_eq!(partial.rejected_spans, 1);
+    assert!(partial.error_message.contains("trace_id"));
+
+    assert_eq!(api(&r, "/api/spans").await["total"], 1);
+    let stats = api(&r, "/api/stats").await;
+    assert_eq!(stats["signals"]["traces"]["total"]["records_rejected"], 1);
+}
+
+#[tokio::test]
+async fn status_fault_applies_for_the_given_number_of_requests() {
+    let r = start().await;
+    set_fault(
+        &r,
+        json!({ "mode": "status", "status": 503, "retry_after_s": 2, "times": 1 }),
+    )
+    .await;
+
+    let first = post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(first.status(), 503);
+    assert_eq!(first.headers()["retry-after"], "2");
+    assert_eq!(api(&r, "/api/logs").await["total"], 0);
+
+    let second = post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(second.status(), 200);
+    assert_eq!(api(&r, "/api/logs").await["total"], 3);
+    assert_eq!(api(&r, "/api/fault").await["remaining"], 0);
+}
+
+#[tokio::test]
+async fn status_fault_reaches_grpc_senders_as_a_grpc_status() {
+    let r = start().await;
+    let mut grpc = LogsServiceClient::connect(format!("http://{}", r.grpc))
+        .await
+        .unwrap();
+    set_fault(
+        &r,
+        json!({ "mode": "status", "status": 429, "retry_after_s": 1 }),
+    )
+    .await;
+    // Setting a fault drops open connections, so the first call after it
+    // may fail on the old connection instead of reaching the fault.
+    let mut code = None;
+    for _ in 0..5 {
+        let err = grpc.export(sample_logs()).await.unwrap_err();
+        code = Some(err.code());
+        if err.code() == tonic::Code::ResourceExhausted {
+            assert!(!err.details().is_empty(), "RetryInfo is attached");
+            break;
+        }
+    }
+    assert_eq!(code, Some(tonic::Code::ResourceExhausted));
+    assert_eq!(api(&r, "/api/logs").await["total"], 0);
+}
+
+#[tokio::test]
+async fn redirect_fault_sends_a_location() {
+    let r = start().await;
+    set_fault(
+        &r,
+        json!({ "mode": "redirect", "location": "http://127.0.0.1:1/v1/logs" }),
+    )
+    .await;
+    let resp = post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(resp.status(), 307);
+    assert_eq!(resp.headers()["location"], "http://127.0.0.1:1/v1/logs");
+}
+
+#[tokio::test]
+async fn close_fault_breaks_the_response() {
+    let r = start().await;
+    set_fault(&r, json!({ "mode": "close" })).await;
+    let sent = client()
+        .post(format!("http://{}/v1/logs", r.http))
+        .header("content-type", PROTOBUF)
+        .body(sample_logs().encode_to_vec())
+        .send()
+        .await;
+    let failed = match sent {
+        Err(_) => true,
+        Ok(resp) => resp.bytes().await.is_err(),
+    };
+    assert!(failed, "the response should end before its declared length");
+}
+
+#[tokio::test]
+async fn slow_fault_delays_the_response_but_stores_the_data() {
+    let r = start().await;
+    set_fault(&r, json!({ "mode": "slow", "delay_ms": 300 })).await;
+    let started = Instant::now();
+    let resp = post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(resp.status(), 200);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert_eq!(api(&r, "/api/logs").await["total"], 3);
+}
+
+#[tokio::test]
+async fn hang_fault_never_answers() {
+    let r = start().await;
+    set_fault(&r, json!({ "mode": "hang" })).await;
+    let sent = client()
+        .post(format!("http://{}/v1/logs", r.http))
+        .header("content-type", PROTOBUF)
+        .timeout(Duration::from_millis(300))
+        .body(sample_logs().encode_to_vec())
+        .send()
+        .await;
+    assert!(sent.unwrap_err().is_timeout());
+
+    clear_fault(&r).await;
+    let resp = post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn refuse_fault_closes_the_listener_until_cleared() {
+    let r = start().await;
+    set_fault(&r, json!({ "mode": "refuse" })).await;
+    let url = format!("http://{}/v1/logs", r.http);
+    let try_post = || async {
+        client()
+            .post(&url)
+            .header("content-type", PROTOBUF)
+            .timeout(Duration::from_secs(2))
+            .body(sample_logs().encode_to_vec())
+            .send()
+            .await
+    };
+
+    // Closing the listener is asynchronous, so allow it a moment.
+    let mut refused = false;
+    for _ in 0..50 {
+        if try_post().await.is_err() {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(refused, "connects should fail while refusing");
+    // The admin listener is not affected.
+    assert_eq!(api(&r, "/api/fault").await["mode"], "refuse");
+
+    clear_fault(&r).await;
+    let mut accepted = false;
+    for _ in 0..50 {
+        if let Ok(resp) = try_post().await {
+            assert_eq!(resp.status(), 200);
+            accepted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(accepted, "the listener should come back on the same port");
+}
+
+#[tokio::test]
+async fn invalid_fault_is_refused() {
+    let r = start().await;
+    for bad in [
+        json!({ "mode": "explode" }),
+        json!({ "mode": "status", "status": 200 }),
+        json!({ "mode": "slow" }),
+        json!({ "mode": "refuse", "times": 2 }),
+    ] {
+        let resp = client()
+            .put(format!("http://{}/api/fault", r.api))
+            .body(bad.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{bad}");
+    }
+    assert_eq!(api(&r, "/api/fault").await["mode"], "none");
+}
+
+#[tokio::test]
+async fn wait_returns_when_records_arrive_and_reset_clears_them() {
+    let r = start().await;
+    let http = r.http;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client()
+            .post(format!("http://{http}/v1/logs"))
+            .header("content-type", PROTOBUF)
+            .body(sample_logs().encode_to_vec())
+            .send()
+            .await
+            .expect("collector answers");
+    });
+
+    let waited = api(
+        &r,
+        "/api/wait?signal=logs&service=api&severity=error&count=1&timeout=5s",
+    )
+    .await;
+    assert_eq!(waited["matched"], true);
+    assert_eq!(waited["count"], 1);
+
+    let timed_out = client()
+        .get(format!(
+            "http://{}/api/wait?signal=logs&count=10&timeout=100ms",
+            r.api
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(timed_out.status(), 408);
+    let body: Value = serde_json::from_slice(&timed_out.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["matched"], false);
+    assert_eq!(body["count"], 3);
+
+    let no_signal = client()
+        .get(format!("http://{}/api/wait?count=1", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_signal.status(), 400);
+
+    let reset = client()
+        .post(format!("http://{}/api/reset", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), 200);
+    assert_eq!(api(&r, "/api/logs").await["total"], 0);
+    assert_eq!(api(&r, "/api/services").await, json!([]));
+    let stats = api(&r, "/api/stats").await;
+    assert_eq!(stats["signals"]["logs"]["total"]["requests"], 0);
+}
+
+#[tokio::test]
+async fn health_endpoints_answer() {
+    let r = start().await;
+    assert_eq!(api(&r, "/healthz").await["status"], "ok");
+    assert_eq!(api(&r, "/readyz").await["status"], "ok");
+}
+
+#[tokio::test]
+async fn oldest_records_are_dropped_at_the_limit() {
+    let r = otelmini::start(Config {
+        grpc_port: 0,
+        http_port: 0,
+        api_port: 0,
+        max_records: 2,
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    let stored = api(&r, "/api/logs").await;
+    assert_eq!(stored["total"], 2);
+    assert_eq!(stored["items"][0]["body"], "slow query");
+}
