@@ -1,7 +1,8 @@
 name: Release
 
-# A tag like v0.1.0 builds the binaries and publishes a release. A manual
-# run builds the same binaries and publishes nothing.
+# A tag like v0.1.0 builds the binaries and the image, then publishes a
+# release and pushes the image to ghcr.io. A manual run builds the same
+# things and publishes nothing.
 on:
   push:
     tags: ['v*']
@@ -14,6 +15,7 @@ env:
   CARGO_TERM_COLOR: always
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   create:
@@ -79,8 +81,48 @@ jobs:
         if: github.ref_type == 'tag'
         run: gh release upload "$GITHUB_REF_NAME" "${{ steps.package.outputs.file }}"
 
+  image:
+    needs: create
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t "$IMAGE:build" --label "org.opencontainers.image.version=${GITHUB_REF_NAME#v}" .
+      - name: Push
+        if: github.ref_type == 'tag'
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          tag="$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+          docker tag "$IMAGE:build" "$tag"
+          docker push "$tag"
+
+  manifest:
+    needs: image
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Publish the multi-arch tags
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          version="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create \
+            -t "$IMAGE:$version" -t "$IMAGE:latest" \
+            "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
+
   publish:
-    needs: build
+    needs: [build, manifest]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
