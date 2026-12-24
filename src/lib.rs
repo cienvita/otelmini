@@ -5,6 +5,7 @@
 pub mod api;
 pub mod convert;
 pub mod fault;
+pub mod hooks;
 pub mod ingest;
 pub mod model;
 pub mod otlp_grpc;
@@ -110,7 +111,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     };
     let grpc_router = faulty(otlp_grpc::router(app.clone()), true);
     let http_router = faulty(otlp_http::router(app.clone()), false);
-    let api_router = api::router(app.clone());
+    let api_router = api::router(app.clone()).merge(hooks::router(app.clone()));
 
     let (grpc_addr, http_addr, api_addr) =
         (grpc.local_addr()?, http.local_addr()?, api.local_addr()?);
