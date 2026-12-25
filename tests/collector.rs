@@ -1432,6 +1432,34 @@ async fn counter_series_report_a_rate() {
         let path = format!("/api/series?name={name}");
         async move { api(r, &path).await["items"][0]["rate"].clone() }
     };
+    let values = api(&r, "/api/metrics/values").await;
+    assert_eq!(values["total"], 3);
+    let by_name = |name: &str| {
+        values["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_name("cumulative")["value"], 5);
+    assert_eq!(by_name("cumulative")["per_second"], 1.75);
+    assert_eq!(by_name("gauge")["value"], 1);
+    assert!(by_name("gauge")["per_second"].is_null());
+    let text = client()
+        .get(format!(
+            "http://{}/api/metrics/values?name=cumulative&format=text",
+            r.api
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(text, "api cumulative 5 1 (1.750/s)\n");
+
     let c = rate("cumulative").await;
     assert_eq!(c["increase"], 35.0);
     assert_eq!(c["window_s"], 20.0);

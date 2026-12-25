@@ -1060,6 +1060,68 @@ pub fn series_list(points: &[Arc<MetricPoint>], quantiles: &[f64], max_points: u
         .collect()
 }
 
+/// The latest value of every series as one flat list: the number for
+/// sums and gauges, count, sum and quantiles for histograms, and the
+/// rate where the series has one.
+pub fn metric_values(points: &[Arc<MetricPoint>], quantiles: &[f64]) -> Vec<Json> {
+    series_list(points, quantiles, 0)
+        .into_iter()
+        .map(|s| {
+            let mut m = serde_json::Map::new();
+            for key in ["service", "name", "kind", "unit", "attributes"] {
+                m.insert(key.to_owned(), s[key].clone());
+            }
+            // Tells apart series that differ only in the resource.
+            let instance = &s["resource"]["service.instance.id"];
+            if !instance.is_null() {
+                m.insert("instance".to_owned(), instance.clone());
+            }
+            for key in ["value", "count", "sum", "min", "max", "quantiles", "time"] {
+                if let Some(v) = s["latest"].get(key) {
+                    m.insert(key.to_owned(), v.clone());
+                }
+            }
+            m.insert("per_second".to_owned(), s["rate"]["per_second"].clone());
+            Json::Object(m)
+        })
+        .collect()
+}
+
+/// One entry of `metric_values` on one line.
+pub fn value_line(v: &Json) -> String {
+    let text = |j: &Json| match j {
+        Json::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let mut line = format!("{} {}", text(&v["service"]), text(&v["name"]));
+    if let Some(attrs) = v["attributes"].as_object().filter(|a| !a.is_empty()) {
+        let pairs: Vec<String> = attrs
+            .iter()
+            .map(|(k, a)| format!("{k}={}", text(a)))
+            .collect();
+        line.push_str(&format!("{{{}}}", pairs.join(",")));
+    }
+    if let Some(value) = v.get("value") {
+        line.push_str(&format!(" {}", text(value)));
+    } else {
+        line.push_str(&format!(" count={} sum={}", v["count"], v["sum"]));
+        for (q, at) in v["quantiles"].as_object().into_iter().flatten() {
+            // 0.5 reads as p50, 0.999 as p99.9.
+            let percent = q
+                .parse::<f64>()
+                .map_or(0.0, |q| (q * 1000.0).round() / 10.0);
+            line.push_str(&format!(" p{percent}={at}"));
+        }
+    }
+    if let Some(unit) = v["unit"].as_str().filter(|u| !u.is_empty()) {
+        line.push_str(&format!(" {unit}"));
+    }
+    if let Some(rate) = v["per_second"].as_f64() {
+        line.push_str(&format!(" ({rate:.3}/s)"));
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1232,6 +1294,21 @@ mod tests {
         // Hex letters alone are a word, and short numbers inside words go.
         assert_eq!(mask("deadbeef cafe v2"), "deadbeef cafe v<n>");
         assert_eq!(mask("no variables here"), "no variables here");
+    }
+
+    #[test]
+    fn value_line_names_quantiles_as_percentiles() {
+        let v = json!({
+            "service": "api", "name": "latency", "unit": "ms",
+            "attributes": { "route": "/orders" },
+            "count": 4, "sum": 307.0,
+            "quantiles": { "0.5": 12.0, "0.999": 250.0 },
+            "per_second": 2.0,
+        });
+        assert_eq!(
+            value_line(&v),
+            "api latency{route=/orders} count=4 sum=307.0 p50=12.0 p99.9=250.0 ms (2.000/s)"
+        );
     }
 
     #[test]

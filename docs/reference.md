@@ -82,6 +82,7 @@ take is a 400, so a misspelled filter cannot match everything.
 | `/api/operations` | Per service, span name and kind: count, errors, error rate and duration quantiles |
 | `/api/graph` | Which service calls which, with call and error counts |
 | `/api/metrics` | Metric names per service, with kind, unit and series count |
+| `/api/metrics/values` | The latest value of every series, flat |
 | `/api/series` | Series of a metric: latest point and recent points |
 | `/api/services` | Last-seen time and record counts per `service.name` |
 | `/api/stats` | Counters per signal and per sender address, stored counts, fault mode |
@@ -109,7 +110,7 @@ Filters, where they apply:
 | `quantile` | Series: comma separated, default `0.5,0.95,0.99` |
 | `points` | Series: recent points per series. Default 100, 0 for latest only |
 | `within` | Services: adds `active`, true if seen within this duration |
-| `format` | Logs and one trace: `text` for plain lines; `json` is the default |
+| `format` | Logs, one trace and metric values: `text` for plain lines; `json` is the default |
 
 `attr` and `resource` conditions:
 
@@ -177,6 +178,14 @@ parents with siblings in start order, `spans`, the full records in
 start order, and `logs`, the log records that carry the trace id. A tree node has `offset_ms` from the start of the trace,
 `duration_ms`, and `self_ms`, the part of its duration no child covers.
 A span whose parent is not stored is a root marked `orphan`.
+
+`/api/metrics/values` takes the metric filters and returns one entry per
+series with its latest `value`, or `count`, `sum` and `quantiles` for a
+histogram, and `per_second` where the series has a rate. Series that
+differ only by `service.instance.id` carry it as `instance`. As text it
+is one line per series:
+
+    api http.server.duration{route=/orders} count=120 sum=5400 p50=40 p95=110 p99=180 ms (2.000/s)
 
 `/api/graph` takes `since` and `until`. An edge is drawn where a span's
 parent belongs to another service, with the number of `calls`, how many

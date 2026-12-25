@@ -328,6 +328,25 @@ async fn metrics(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     Json(json!({ "total": items.len(), "items": items })).into_response()
 }
 
+/// The latest value of every series, flat.
+async fn metric_values(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let p = match parse(pairs, &with(POINT_PARAMS, &["quantile", "format"])) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let quantiles = if p.quantiles.is_empty() {
+        DEFAULT_QUANTILES.to_vec()
+    } else {
+        p.quantiles.clone()
+    };
+    let items = query::metric_values(&app.store.points(|m| p.point(m)), &quantiles);
+    if p.text {
+        let lines: Vec<String> = items.iter().map(query::value_line).collect();
+        return text(lines.join("\n") + "\n");
+    }
+    Json(json!({ "total": items.len(), "items": items })).into_response()
+}
+
 async fn series(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let p = match parse(pairs, &with(POINT_PARAMS, &["quantile", "points"])) {
         Ok(p) => p,
@@ -358,6 +377,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/operations", get(operations))
         .route("/api/graph", get(graph))
         .route("/api/metrics", get(metrics))
+        .route("/api/metrics/values", get(metric_values))
         .route("/api/series", get(series))
         .with_state(app)
 }
