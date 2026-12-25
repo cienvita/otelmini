@@ -11,4 +11,6 @@ COPY --from=build /src/target/release/otelmini /usr/local/bin/otelmini
 EXPOSE 4317 4318 4319
 # otelmini exits on SIGINT; without this `docker stop` waits for the kill.
 STOPSIGNAL SIGINT
-ENTRYPOINT ["/usr/local/bin/otelmini", "--bind", "0.0.0.0"]
+# Senders are outside the container, so listen on every address.
+ENV OTELMINI_BIND=0.0.0.0
+ENTRYPOINT ["/usr/local/bin/otelmini"]

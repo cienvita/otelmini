@@ -28,7 +28,8 @@ from source:
 | 4319 | Query API and test hooks |
 
 It listens on `127.0.0.1`; pass `--bind 0.0.0.0` for senders in containers
-or on other hosts. `--help` lists the rest.
+or on other hosts. `--help` lists the rest. Each option also reads an
+environment variable, `OTELMINI_BIND` for `--bind` and so on.
 
     OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317   # gRPC
     OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # http/protobuf

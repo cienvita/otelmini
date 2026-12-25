@@ -5,50 +5,53 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// OTLP collector for development and test environments.
+///
+/// Every option can also be set through the environment variable shown
+/// with it. A command line option wins over its variable.
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Args {
     /// Address to listen on. Use 0.0.0.0 to accept senders in containers
     /// or on other hosts.
-    #[arg(long, default_value = "127.0.0.1")]
+    #[arg(long, default_value = "127.0.0.1", env = "OTELMINI_BIND")]
     bind: IpAddr,
 
     /// OTLP/gRPC port.
-    #[arg(long, default_value_t = 4317)]
+    #[arg(long, default_value_t = 4317, env = "OTELMINI_GRPC_PORT")]
     grpc_port: u16,
 
     /// OTLP/HTTP port.
-    #[arg(long, default_value_t = 4318)]
+    #[arg(long, default_value_t = 4318, env = "OTELMINI_HTTP_PORT")]
     http_port: u16,
 
     /// Query and test hook API port.
-    #[arg(long, default_value_t = 4319)]
+    #[arg(long, default_value_t = 4319, env = "OTELMINI_API_PORT")]
     api_port: u16,
 
     /// Records kept per signal before the oldest is dropped.
-    #[arg(long, default_value_t = 100_000)]
+    #[arg(long, default_value_t = 100_000, env = "OTELMINI_MAX_RECORDS")]
     max_records: usize,
 
     /// Drop records older than this, for example 30m. Off by default.
-    #[arg(long, value_parser = humantime::parse_duration)]
+    #[arg(long, value_parser = humantime::parse_duration, env = "OTELMINI_MAX_AGE")]
     max_age: Option<Duration>,
 
     /// Largest request body in bytes, before decompression.
-    #[arg(long, default_value_t = 16 << 20)]
+    #[arg(long, default_value_t = 16 << 20, env = "OTELMINI_MAX_BODY_BYTES")]
     max_body_bytes: usize,
 
     /// Largest request body in bytes, after decompression.
-    #[arg(long, default_value_t = 64 << 20)]
+    #[arg(long, default_value_t = 64 << 20, env = "OTELMINI_MAX_DECOMPRESSED_BYTES")]
     max_decompressed_bytes: usize,
 
     /// Also write everything received to logs.jsonl, spans.jsonl,
     /// metrics.jsonl and rejected.jsonl in this directory.
-    #[arg(long)]
+    #[arg(long, env = "OTELMINI_JSONL_DIR")]
     jsonl_dir: Option<PathBuf>,
 
     /// Size in bytes at which a jsonl file is renamed to <name>.1 and
     /// started again.
-    #[arg(long, default_value_t = 64 << 20)]
+    #[arg(long, default_value_t = 64 << 20, env = "OTELMINI_JSONL_MAX_BYTES")]
     jsonl_max_bytes: u64,
 }
 
