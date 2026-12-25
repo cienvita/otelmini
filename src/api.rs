@@ -293,9 +293,16 @@ async fn exceptions(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Respons
         Ok(p) => p,
         Err(r) => return r,
     };
+    // Spans are picked by service only: the time range is about when
+    // the exception happened, not when its span began.
+    let any_time = Params {
+        service: p.service.clone(),
+        ..Params::default()
+    };
     let mut items = query::exceptions(
-        &app.store.spans(|s| p.span(s)),
+        &app.store.spans(|s| any_time.span(s)),
         &app.store.logs(|l| p.log(l)),
+        |at| p.since.is_none_or(|t| at >= t) && p.until.is_none_or(|t| at <= t),
     );
     let total = items.len();
     items.truncate(p.limit.unwrap_or(DEFAULT_LIMIT));
@@ -322,14 +329,14 @@ async fn diff(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
         after_seq: None,
         ..p
     };
-    let mut out = query::diff(
-        &app.store.logs(|l| p.log(l)),
-        &app.store.spans(|s| p.span(s)),
-        &app.store.points(|m| p.point(m)),
-        after,
-        p.limit.unwrap_or(20),
-    );
-    out["last_seq"] = app.store.stats()["last_seq"].clone();
+    // One snapshot, so the cursor handed back covers what was compared
+    // and nothing that arrived while comparing.
+    let (mut logs, mut spans, mut points, seq) = app.store.snapshot();
+    logs.retain(|l| p.log(l));
+    spans.retain(|s| p.span(s));
+    points.retain(|m| p.point(m));
+    let mut out = query::diff(&logs, &spans, &points, after, p.limit.unwrap_or(20));
+    out["last_seq"] = json!(seq);
     if p.text {
         return text(query::diff_text(&out));
     }

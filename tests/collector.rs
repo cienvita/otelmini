@@ -1887,7 +1887,9 @@ async fn diff_reports_what_is_new_since_a_cursor() {
     let quiet = api(&r, &format!("/api/diff?after_seq={cursor}")).await;
     assert_eq!(quiet["records"]["logs"], 0);
     assert_eq!(quiet["new_log_patterns"]["total"], 0);
-    assert_eq!(quiet["quiet_services"], json!(["api", "batch"]));
+    assert_eq!(quiet["quiet_services"]["items"], json!(["api", "batch"]));
+    // The cursor it hands back is the one it compared up to.
+    assert_eq!(quiet["last_seq"], cursor);
 
     // After: a known pattern again, a new error, a new failing
     // operation, a new service and a new metric. batch says nothing.
@@ -1939,8 +1941,13 @@ async fn diff_reports_what_is_new_since_a_cursor() {
     assert_eq!(failing["items"][0]["name"], "POST /pay");
     assert_eq!(failing["items"][0]["trace_id"], "03".repeat(16));
     assert_eq!(d["new_metrics"]["total"], 5);
-    assert_eq!(d["new_services"], json!(["mailer"]));
-    assert_eq!(d["quiet_services"], json!(["batch"]));
+    assert!(failing["items"][0]["kind"].is_string());
+    assert_eq!(d["new_services"]["items"], json!(["mailer"]));
+    assert_eq!(d["quiet_services"]["items"], json!(["batch"]));
+    // Every list is cut to the limit and says how many there were.
+    let all = api(&r, "/api/diff?after_seq=0&limit=1").await;
+    assert_eq!(all["new_services"]["total"], 3);
+    assert_eq!(all["new_services"]["items"], json!(["api"]));
     assert!(d["last_seq"].as_u64().unwrap() > cursor);
 
     let get_text = |path: String| {
@@ -1970,8 +1977,8 @@ async fn diff_reports_what_is_new_since_a_cursor() {
         lines.contains(&format!("  api POST /pay x1 trace={}\n", "03".repeat(16))),
         "{lines}"
     );
-    assert!(lines.contains("\nnew services: mailer\n"), "{lines}");
-    assert!(lines.contains("\nquiet services: batch\n"), "{lines}");
+    assert!(lines.contains("\nnew services (1): mailer\n"), "{lines}");
+    assert!(lines.contains("\nquiet services (1): batch\n"), "{lines}");
 
     let first_look = get_text("/api/overview?format=text".to_owned()).await;
     assert!(
@@ -1995,7 +2002,7 @@ async fn diff_reports_what_is_new_since_a_cursor() {
     )
     .await;
     assert_eq!(scoped["records"]["logs"], 0);
-    assert_eq!(scoped["new_services"], json!(["mailer"]));
+    assert_eq!(scoped["new_services"]["items"], json!(["mailer"]));
 
     let missing = client()
         .get(format!("http://{}/api/diff", r.api))
@@ -2061,7 +2068,7 @@ async fn expect_passes_or_fails_with_reasons() {
     let (status, body) = expect("signal=metrics&name=requests&value_min=10").await;
     assert_eq!(status, 417);
     assert_eq!(body["failures"].as_array().unwrap().len(), 1);
-    assert_eq!(body["failures"][0], r#"api requests{"route":"/b"} is 1"#);
+    assert_eq!(body["failures"][0], "api requests{route=/b} is 1");
     // A histogram has no single value.
     assert_eq!(
         expect("signal=metrics&name=latency&value_min=1").await.0,
@@ -2071,6 +2078,33 @@ async fn expect_passes_or_fails_with_reasons() {
     assert_eq!(expect("signal=metrics&name=nope&value_min=1").await.0, 417);
 
     assert_eq!(expect("signal=logs&value_min=1").await.0, 400);
+    // A bound that is not a number must not pass everything.
+    assert_eq!(
+        expect("signal=metrics&name=requests&value_max=NaN").await.0,
+        400
+    );
+    assert_eq!(
+        expect("signal=metrics&name=requests&value_max=inf").await.0,
+        400
+    );
+
+    // Integers beyond what a float holds are compared exactly.
+    let big = metric(
+        "big",
+        pm::metric::Data::Gauge(pm::Gauge {
+            data_points: vec![number_point(9_007_199_254_740_993, 0, vec![])],
+        }),
+    );
+    post(&r, "/v1/metrics", metrics("api", vec![big]).encode_to_vec()).await;
+    let (status, body) = expect("signal=metrics&name=big&value_max=9007199254740992").await;
+    assert_eq!(status, 417, "{body}");
+    assert_eq!(body["failures"][0], "api big is 9007199254740993");
+    assert_eq!(
+        expect("signal=metrics&name=big&value_max=9007199254740993")
+            .await
+            .0,
+        200
+    );
     assert_eq!(expect("min=1").await.0, 400);
 }
 
@@ -2379,6 +2413,97 @@ async fn a_fault_can_be_limited_to_one_service() {
         .await
         .unwrap();
     assert_eq!(bad.status(), 400);
+}
+
+#[tokio::test]
+async fn exceptions_are_placed_by_when_they_happened() {
+    use opentelemetry_proto::tonic::trace::v1::span::Event;
+    let r = start().await;
+    let s = 1_000_000_000u64;
+    // A span that starts at 10 s and fails at 70 s, then again at 80 s
+    // in another span, that time with no stack trace.
+    let failing = |id: u8, at: u64, stack: Option<&str>| {
+        let mut attributes = vec![
+            kv("exception.type", "TimeoutError"),
+            kv("exception.message", "gave up"),
+        ];
+        attributes.extend(stack.map(|t| kv("exception.stacktrace", t)));
+        Span {
+            trace_id: vec![id; 16],
+            span_id: vec![id; 8],
+            name: "job".to_owned(),
+            start_time_unix_nano: 10 * s,
+            end_time_unix_nano: 90 * s,
+            events: vec![Event {
+                name: "exception".to_owned(),
+                time_unix_nano: at * s,
+                attributes,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    };
+    let req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource("api"),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![failing(1, 70, Some("at frame0")), failing(2, 80, None)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    post(&r, "/v1/traces", req.encode_to_vec()).await;
+
+    let minute = "1970-01-01T00:01:00Z";
+    // Both happened after the first minute, though their spans began in it.
+    assert_eq!(
+        api(&r, &format!("/api/exceptions?until={minute}")).await["total"],
+        0
+    );
+    let after = api(&r, &format!("/api/exceptions?since={minute}")).await;
+    assert_eq!(after["items"][0]["count"], 2);
+    // The example is the later one, which has no stack trace: the
+    // earlier one's must not be shown with it.
+    assert_eq!(after["items"][0]["example"]["trace_id"], "02".repeat(16));
+    assert!(after["items"][0]["example"]["stacktrace"].is_null());
+}
+
+#[tokio::test]
+async fn a_service_fault_leaves_other_requests_as_they_were() {
+    let r = start_with(Limits {
+        max_body_bytes: 1024,
+        max_decompressed_bytes: 4096,
+    })
+    .await;
+    set_fault(
+        &r,
+        json!({ "mode": "status", "status": 503, "service": "api", "times": 1 }),
+    )
+    .await;
+
+    // Too large to look into: refused and counted the usual way.
+    let too_big = post(&r, "/v1/logs", vec![0; 2048]).await;
+    assert_eq!(too_big.status(), 413);
+    let status = otelmini::status::RpcStatus::decode(too_big.bytes().await.unwrap()).unwrap();
+    assert_eq!(status.code, 8);
+    let stats = api(&r, "/api/stats").await;
+    assert_eq!(stats["signals"]["logs"]["total"]["rejected_requests"], 1);
+
+    // api is named but sends nothing; the records are web's.
+    let mut mixed = logs("web", vec![log(9, "hello", vec![])]);
+    mixed
+        .resource_logs
+        .extend(logs("api", vec![]).resource_logs);
+    assert_eq!(
+        post(&r, "/v1/logs", mixed.encode_to_vec()).await.status(),
+        200
+    );
+    assert_eq!(api(&r, "/api/fault").await["remaining"], 1);
+
+    let one = logs("api", vec![log(9, "hello", vec![])]).encode_to_vec();
+    assert_eq!(post(&r, "/v1/logs", one.clone()).await.status(), 503);
+    assert_eq!(post(&r, "/v1/logs", one).await.status(), 200);
 }
 
 #[tokio::test]

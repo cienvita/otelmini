@@ -283,6 +283,26 @@ impl Store {
     // filter after releasing it, so a slow filter such as a regular
     // expression over every log body does not hold up ingest.
 
+    /// Everything stored and the sequence number it goes up to, taken
+    /// together so a cursor made from one covers exactly the other.
+    #[allow(clippy::type_complexity)]
+    pub fn snapshot(
+        &self,
+    ) -> (
+        Vec<Arc<LogEntry>>,
+        Vec<Arc<SpanEntry>>,
+        Vec<Arc<MetricPoint>>,
+        u64,
+    ) {
+        let g = self.lock();
+        (
+            g.logs.iter().cloned().collect(),
+            g.spans.iter().cloned().collect(),
+            g.points.iter().cloned().collect(),
+            g.seq,
+        )
+    }
+
     fn all_logs(&self) -> Vec<Arc<LogEntry>> {
         self.lock().logs.iter().cloned().collect()
     }

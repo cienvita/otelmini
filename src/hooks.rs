@@ -172,7 +172,12 @@ async fn expect(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
         limit: Some(p.limit.unwrap_or(5)),
         ..p
     };
-    let points = app.store.points(|m| p.point(m));
+    // Only a metric assertion needs the points.
+    let points = if signal == "metrics" {
+        app.store.points(|m| p.point(m))
+    } else {
+        Vec::new()
+    };
     let mut out = match signal.as_str() {
         "logs" => page(
             &app.store.logs(|l| p.log(l)),
@@ -198,17 +203,18 @@ async fn expect(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     }
     if on_values {
         for v in crate::query::metric_values(&points, &[]) {
-            let name = format!(
-                "{} {}{}",
-                v["service"].as_str().unwrap_or(""),
-                v["name"].as_str().unwrap_or(""),
-                v["attributes"]
-            );
-            let Some(value) = v["value"].as_f64() else {
+            use std::cmp::Ordering::{Greater, Less};
+            let name = crate::query::series_label(&v);
+            let value = &v["value"];
+            if !value.is_number() {
                 failures.push(format!("{name} has no single value to compare"));
                 continue;
-            };
-            if p.value_min.is_some_and(|m| value < m) || p.value_max.is_some_and(|m| value > m) {
+            }
+            let below = p.value_min.is_some_and(|b| b.compare(value) == Some(Less));
+            let above = p
+                .value_max
+                .is_some_and(|b| b.compare(value) == Some(Greater));
+            if below || above {
                 failures.push(format!("{name} is {value}"));
             }
         }

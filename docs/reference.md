@@ -195,8 +195,9 @@ up to it, for answering what a change did. Take `last_seq` from
 It returns the `records` counted since, then what was not there before:
 `new_log_patterns` (errors first), `new_failing_operations` with a trace
 id each, `new_metrics`, `new_services`, and `quiet_services`, which sent
-before and have not since. It takes `service` and a `limit` per list
-(default 20), and returns `last_seq` for the next comparison.
+before and have not since. Each list is `{"total", "items"}`, with
+`items` cut to `limit` (default 20). It takes `service`, and returns
+the `last_seq` it compared up to, for the next comparison.
 
 `/api/spans/slow` takes the span filters and returns the spans that took
 at least `factor` times (default 3) the median duration of their
@@ -210,7 +211,9 @@ an `exception.type` attribute, and groups them by service, type and
 message with the varying parts masked. Each group has its `count`,
 `first` and `last` time, and the latest occurrence as `example`: the
 message, a trace id, the span it happened in, and the first 12 lines of
-the stack trace. It takes `service`, `since`, `until` and `limit`.
+the stack trace. It takes `service`, `since`, `until` and `limit`; the
+time range is about when the exception happened, not when its span
+began.
 
 `/api/attributes?signal=logs` (or `traces`, `metrics`) answers which
 attributes there are to filter on. It takes the filters of that signal
@@ -292,7 +295,8 @@ With no bound given it expects at least one match. The answer has
 `pass`, `count`, the `failures` in words, and up to `limit` (default 5)
 of the matching records in `items`, which for `max=0` are the ones that
 should not be there. Value bounds apply to sums and gauges; a histogram
-has no single value and fails them.
+has no single value and fails them. A bound must be a finite number,
+and integer bounds are compared with integer values exactly.
 
 ### Reset
 
@@ -329,7 +333,8 @@ whatever order they arrive. `GET /api/fault` shows what is `remaining`.
 Add `"service": "api"` to apply a fault to requests that carry records
 of that `service.name`, and leave other senders alone. The request body
 is read to find out, so `hang` and `close` then act after the body has
-arrived.
+arrived. A body over the size limit is not looked into and is refused
+as usual, and a resource with no records does not count as a sender.
 
 None of the four applies to `refuse`, which closes the port.
 

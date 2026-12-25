@@ -37,8 +37,8 @@ pub struct Params {
     pub text: bool,
     pub min: Option<usize>,
     pub max: Option<usize>,
-    pub value_min: Option<f64>,
-    pub value_max: Option<f64>,
+    pub value_min: Option<Bound>,
+    pub value_max: Option<Bound>,
     pub factor: Option<f64>,
 }
 
@@ -162,6 +162,42 @@ fn number<T: std::str::FromStr>(k: &str, v: &str) -> Result<T, String> {
         .map_err(|_| format!("bad value '{v}' for '{k}': expected a number"))
 }
 
+fn finite(k: &str, v: &str) -> Result<f64, String> {
+    let n: f64 = number(k, v)?;
+    if n.is_finite() {
+        Ok(n)
+    } else {
+        Err(format!("bad value '{v}' for '{k}': expected a number"))
+    }
+}
+
+/// A bound on a metric value. Integers stay integers, so a 64 bit
+/// counter is compared exactly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Bound {
+    Int(i64),
+    Float(f64),
+}
+
+impl Bound {
+    fn parse(k: &str, v: &str) -> Result<Bound, String> {
+        match v.parse::<i64>() {
+            Ok(i) => Ok(Bound::Int(i)),
+            Err(_) => finite(k, v).map(Bound::Float),
+        }
+    }
+
+    /// How a JSON number compares with the bound; None if it is not
+    /// a number.
+    pub fn compare(&self, value: &Json) -> Option<std::cmp::Ordering> {
+        match (value.as_i64(), self) {
+            (Some(v), Bound::Int(b)) => Some(v.cmp(b)),
+            (_, Bound::Int(b)) => value.as_f64()?.partial_cmp(&(*b as f64)),
+            (_, Bound::Float(b)) => value.as_f64()?.partial_cmp(b),
+        }
+    }
+}
+
 impl Params {
     /// Parses a query string. A parameter the endpoint does not take is an
     /// error, so a misspelled filter cannot silently match everything.
@@ -219,9 +255,9 @@ impl Params {
                 "sort" => p.sort = Some(v),
                 "min" => p.min = Some(number(&k, &v)?),
                 "max" => p.max = Some(number(&k, &v)?),
-                "value_min" => p.value_min = Some(number(&k, &v)?),
-                "value_max" => p.value_max = Some(number(&k, &v)?),
-                "factor" => p.factor = Some(number(&k, &v)?),
+                "value_min" => p.value_min = Some(Bound::parse(&k, &v)?),
+                "value_max" => p.value_max = Some(Bound::parse(&k, &v)?),
+                "factor" => p.factor = Some(finite(&k, &v)?),
                 "format" => match v.as_str() {
                     "text" => p.text = true,
                     "json" => p.text = false,
@@ -602,11 +638,11 @@ pub fn service_graph(spans: &[Arc<SpanEntry>]) -> Json {
 /// replaced: numbers by `<n>`, UUIDs by `<uuid>` and other hex ids by
 /// `<hex>`.
 pub fn mask(body: &str) -> String {
-    // A UUID, or a run of letters and digits with an optional decimal
-    // part. What kind of run it is gets decided below.
+    // A UUID, a decimal with an optional unit, or a run of letters and
+    // digits. What kind of run it is gets decided below.
     static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b|[0-9A-Za-z]+(?:\.[0-9]+)?",
+            r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b|[0-9]+\.[0-9]+[A-Za-z]*\b|[0-9A-Za-z]+",
         )
         .expect("a valid pattern")
     });
@@ -686,10 +722,10 @@ pub fn diff(
     });
 
     let failed = |spans: &[Arc<SpanEntry>]| {
-        let mut m: BTreeMap<(String, String), (usize, String)> = BTreeMap::new();
+        let mut m: BTreeMap<(String, String, &str), (usize, String)> = BTreeMap::new();
         for s in spans.iter().filter(|s| s.status == SpanStatus::Error) {
             let e = m
-                .entry((s.resource.service.clone(), s.name.clone()))
+                .entry((s.resource.service.clone(), s.name.clone(), s.kind))
                 .or_insert((0, s.trace_id.clone()));
             e.0 += 1;
             e.1.clone_from(&s.trace_id);
@@ -700,8 +736,14 @@ pub fn diff(
     let failing: Vec<Json> = failed(new_spans)
         .into_iter()
         .filter(|(key, _)| !failed_before.contains_key(key))
-        .map(|((service, name), (errors, trace_id))| {
-            json!({ "service": service, "name": name, "errors": errors, "trace_id": trace_id })
+        .map(|((service, name, kind), (errors, trace_id))| {
+            json!({
+                "service": service,
+                "name": name,
+                "kind": kind,
+                "errors": errors,
+                "trace_id": trace_id,
+            })
         })
         .collect();
 
@@ -742,8 +784,8 @@ pub fn diff(
         "new_log_patterns": cut(patterns),
         "new_failing_operations": cut(failing),
         "new_metrics": cut(new_metrics),
-        "new_services": now.difference(&before).collect::<Vec<_>>(),
-        "quiet_services": before.difference(&now).collect::<Vec<_>>(),
+        "new_services": cut(now.difference(&before).map(|s| json!(s)).collect()),
+        "quiet_services": cut(before.difference(&now).map(|s| json!(s)).collect()),
     })
 }
 
@@ -943,8 +985,10 @@ pub fn trace_tree(spans: &[Arc<SpanEntry>]) -> Json {
                 .copied()
                 .filter(|&c| built[c].is_some())
                 .collect();
-            let intervals = kids
+            // Children moved to the top level still cover this span.
+            let intervals = children[i]
                 .iter()
+                .filter(|&&c| built[c].is_some() || cut[c])
                 .map(|&c| (spans[c].start_ns, spans[c].end_ns))
                 .collect();
             let mut node = json!({
@@ -1245,6 +1289,9 @@ pub fn metric_values(points: &[Arc<MetricPoint>], quantiles: &[f64]) -> Vec<Json
             if !instance.is_null() {
                 m.insert("instance".to_owned(), instance.clone());
             }
+            if s["scope"].as_str().is_some_and(|n| !n.is_empty()) {
+                m.insert("scope".to_owned(), s["scope"].clone());
+            }
             for key in ["value", "count", "sum", "min", "max", "quantiles", "time"] {
                 if let Some(v) = s["latest"].get(key) {
                     m.insert(key.to_owned(), v.clone());
@@ -1257,7 +1304,9 @@ pub fn metric_values(points: &[Arc<MetricPoint>], quantiles: &[f64]) -> Vec<Json
 }
 
 /// One entry of `metric_values` on one line.
-pub fn value_line(v: &Json) -> String {
+/// What tells one series from another, as text: service, name,
+/// attributes, and the instance and scope where there are any.
+pub fn series_label(v: &Json) -> String {
     let text = |j: &Json| match j {
         Json::String(s) => s.clone(),
         other => other.to_string(),
@@ -1270,15 +1319,27 @@ pub fn value_line(v: &Json) -> String {
             .collect();
         line.push_str(&format!("{{{}}}", pairs.join(",")));
     }
+    for key in ["instance", "scope"] {
+        if let Some(value) = v.get(key) {
+            line.push_str(&format!(" {key}={}", text(value)));
+        }
+    }
+    line
+}
+
+pub fn value_line(v: &Json) -> String {
+    let text = |j: &Json| match j {
+        Json::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let mut line = series_label(v);
     if let Some(value) = v.get("value") {
         line.push_str(&format!(" {}", text(value)));
     } else {
         line.push_str(&format!(" count={} sum={}", v["count"], v["sum"]));
         for (q, at) in v["quantiles"].as_object().into_iter().flatten() {
             // 0.5 reads as p50, 0.999 as p99.9.
-            let percent = q
-                .parse::<f64>()
-                .map_or(0.0, |q| (q * 1000.0).round() / 10.0);
+            let percent = q.parse::<f64>().map_or(0.0, |q| (q * 1e8).round() / 1e6);
             line.push_str(&format!(" p{percent}={at}"));
         }
     }
@@ -1347,7 +1408,11 @@ pub fn attribute_summary<'a>(sets: impl Iterator<Item = &'a Attrs>, top: usize) 
 /// Exceptions recorded as `exception` span events or as log records
 /// with an `exception.type` attribute, grouped by service, type and
 /// masked message, most frequent first.
-pub fn exceptions(spans: &[Arc<SpanEntry>], logs: &[Arc<LogEntry>]) -> Vec<Json> {
+pub fn exceptions(
+    spans: &[Arc<SpanEntry>],
+    logs: &[Arc<LogEntry>],
+    within: impl Fn(u64) -> bool,
+) -> Vec<Json> {
     struct Group {
         count: usize,
         first_ns: u64,
@@ -1380,9 +1445,7 @@ pub fn exceptions(spans: &[Arc<SpanEntry>], logs: &[Arc<LogEntry>]) -> Vec<Json>
             g.trace_id = trace_id.to_owned();
             g.span = span.map(str::to_owned);
             let trace = text("exception.stacktrace");
-            if !trace.is_empty() {
-                g.stacktrace = Some(trace);
-            }
+            g.stacktrace = (!trace.is_empty()).then_some(trace);
         }
     };
     for s in spans {
@@ -1392,6 +1455,10 @@ pub fn exceptions(spans: &[Arc<SpanEntry>], logs: &[Arc<LogEntry>]) -> Vec<Json>
             } else {
                 s.start_ns
             };
+            // By when it happened, which can be long after the span began.
+            if !within(at) {
+                continue;
+            }
             add(
                 &s.resource.service,
                 &e.attributes,
@@ -1460,16 +1527,19 @@ pub fn slow_spans(spans: &[Arc<SpanEntry>], factor: f64) -> Vec<Json> {
         if spans.len() < MIN_SPANS_FOR_TYPICAL {
             continue;
         }
-        let ms = |s: &SpanEntry| duration_ms(s.start_ns, s.end_ns);
-        let mut all: Vec<f64> = spans.iter().map(|s| ms(s)).collect();
+        // Compared in nanoseconds: milliseconds as floats put a span
+        // exactly at the factor just under it.
+        let ns = |s: &SpanEntry| s.end_ns.saturating_sub(s.start_ns) as f64;
+        let mut all: Vec<f64> = spans.iter().map(|s| ns(s)).collect();
         all.sort_by(f64::total_cmp);
-        let typical = nearest_rank(&all, 0.5);
-        if typical <= 0.0 {
+        let typical_ns = nearest_rank(&all, 0.5);
+        if typical_ns <= 0.0 {
             continue;
         }
+        let typical = typical_ns / 1e6;
         for s in &spans {
-            let took = ms(s);
-            let ratio = took / typical;
+            let took = ns(s) / 1e6;
+            let ratio = ns(s) / typical_ns;
             if ratio < factor {
                 continue;
             }
@@ -1638,9 +1708,18 @@ pub fn diff_text(d: &Json) -> String {
         ("new services", "new_services"),
         ("quiet services", "quiet_services"),
     ] {
-        let names: Vec<String> = d[key].as_array().into_iter().flatten().map(plain).collect();
+        let names: Vec<String> = d[key]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(plain)
+            .collect();
         if !names.is_empty() {
-            out.push_str(&format!("\n{title}: {}\n", names.join(", ")));
+            out.push_str(&format!(
+                "\n{title} ({}): {}\n",
+                d[key]["total"],
+                names.join(", ")
+            ));
         }
     }
     out.push_str(&format!("\nlast_seq {}\n", plain(&d["last_seq"])));
@@ -1853,6 +1932,11 @@ mod tests {
         // The same pattern whatever the size of the number.
         assert_eq!(mask("took 1234567.5ms"), "took <n>ms");
         assert_eq!(mask("took 12345678.5ms"), "took <n>ms");
+        // A dot before a UUID that starts with a digit.
+        assert_eq!(
+            mask("Service.2c2bd053-088a-444a-b65f-345aa44a9396 up"),
+            "Service.<uuid> up"
+        );
         assert_eq!(mask("http2 to 10.0.0.12:8080"), "http<n> to <n>.<n>:<n>");
     }
 
@@ -1869,6 +1953,32 @@ mod tests {
             value_line(&v),
             "api latency{route=/orders} count=4 sum=307.0 p50=12.0 p99.9=250.0 ms (2.000/s)"
         );
+    }
+
+    #[test]
+    fn value_line_keeps_close_quantiles_apart() {
+        let v = json!({
+            "service": "api", "name": "latency", "scope": "http",
+            "attributes": {},
+            "count": 4, "sum": 20.0,
+            "quantiles": { "0.9999": 5.0, "1": 10.0 },
+        });
+        assert_eq!(
+            value_line(&v),
+            "api latency scope=http count=4 sum=20.0 p99.99=5.0 p100=10.0"
+        );
+    }
+
+    #[test]
+    fn bounds_compare_large_integers_exactly() {
+        let bound = Bound::parse("value_max", "9007199254740992").unwrap();
+        let above = json!(9_007_199_254_740_993i64);
+        assert_eq!(bound.compare(&above), Some(std::cmp::Ordering::Greater));
+        assert_eq!(
+            Bound::parse("value_max", "1.5").unwrap().compare(&json!(1)),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert!(Bound::parse("value_max", "NaN").is_err());
     }
 
     #[test]
