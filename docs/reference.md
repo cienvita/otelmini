@@ -126,7 +126,7 @@ Filters, where they apply:
 
 Values are compared as text. Regular expressions use the syntax of the
 Rust `regex` crate and match anywhere unless anchored; `(?i)` makes one
-case insensitive. Encode `=`, `^` and `&` in a URL, or let curl do it:
+case insensitive. Encode `=`, `^`, `&` and `+` in a URL, or let curl do it:
 
     curl -G localhost:4319/api/logs --data-urlencode 'attr=db^=orders'
 
@@ -139,7 +139,8 @@ with each `last_seq` reads everything in order; `total` larger than
 given.
 
 `/api/overview` is meant as the first call: for each service it gives
-log, span, trace and metric counts with how many are errors, then the
+log, span, trace and metric counts with how many are errors (a trace
+counts as an error for every service in it when any of its spans is), then the
 newest error logs and error traces (`limit` of each, default 5), the
 rejected request and record counts, and the fault mode. It takes
 `service`, `since` and `until`.
@@ -178,7 +179,9 @@ attribute such as `service.instance.id` are separate series.
 parents with siblings in start order, `spans`, the full records in
 start order, and `logs`, the log records that carry the trace id. A tree node has `offset_ms` from the start of the trace,
 `duration_ms`, and `self_ms`, the part of its duration no child covers.
-A span whose parent is not stored is a root marked `orphan`.
+A span whose parent is not stored is a root marked `orphan`. Nesting
+stops at 50 levels: a span below that starts a new top level entry with
+the id of its parent in `continues`.
 
 `/api/diff?after_seq=N` compares the records stored after `N` with those
 up to it, for answering what a change did. Take `last_seq` from
@@ -201,8 +204,9 @@ is one line per series:
 parent belongs to another service, with the number of `calls`, how many
 were `errors`, and the duration of the called side. A client or producer
 span that no stored span answers gives an edge to what its `peer.service`,
-`db.system.name`, `db.system`, `messaging.system` or `server.address`
-attribute names, marked `external`; that is how a database shows up.
+`db.system.name`, `db.system`, `messaging.system`, `server.address` or
+`net.peer.name` attribute names. The target is marked `external` unless
+it is itself a service that sent spans; that is how a database shows up.
 
 `/api/operations` takes the span filters and groups what matches. Its
 `duration_ms` quantiles are exact, taken from the stored spans and not

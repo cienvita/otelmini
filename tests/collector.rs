@@ -1534,7 +1534,7 @@ async fn fault_times_can_count_for_each_signal() {
 #[tokio::test]
 async fn shutdown_answers_requests_in_flight() {
     let r = start().await;
-    set_fault(&r, json!({ "mode": "slow", "delay_ms": 400 })).await;
+    set_fault(&r, json!({ "mode": "slow", "delay_ms": 1500 })).await;
     let (http, api_addr) = (r.http, r.api);
     let in_flight = tokio::spawn(async move {
         client()
@@ -1544,8 +1544,11 @@ async fn shutdown_answers_requests_in_flight() {
             .send()
             .await
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(r.shutdown(Duration::from_secs(5)).await, "drained in time");
+    // The slow fault stores first and then holds the answer back, so
+    // the records showing up means the request is in flight.
+    let arrived = api(&r, "/api/wait?signal=logs&count=3&timeout=10s").await;
+    assert_eq!(arrived["matched"], true);
+    assert!(r.shutdown(Duration::from_secs(10)).await, "drained in time");
     let resp = in_flight.await.unwrap().expect("the request was answered");
     assert_eq!(resp.status(), 200);
 
@@ -1559,7 +1562,7 @@ async fn shutdown_answers_requests_in_flight() {
 #[tokio::test]
 async fn shutdown_gives_up_on_a_request_that_never_ends() {
     let r = start().await;
-    set_fault(&r, json!({ "mode": "hang" })).await;
+    set_fault(&r, json!({ "mode": "hang", "times": 1 })).await;
     let http = r.http;
     let hung = tokio::spawn(async move {
         client()
@@ -1569,7 +1572,16 @@ async fn shutdown_gives_up_on_a_request_that_never_ends() {
             .send()
             .await
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The fault count dropping means the request has reached it.
+    let mut hanging = false;
+    for _ in 0..500 {
+        if api(&r, "/api/fault").await["remaining"] == 0 {
+            hanging = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hanging, "the request reached the fault");
     let started = Instant::now();
     assert!(!r.shutdown(Duration::from_millis(300)).await);
     assert!(started.elapsed() < Duration::from_secs(3));
@@ -1772,7 +1784,22 @@ async fn graph_shows_which_service_calls_which() {
         vec![
             span(3, Some(2), 2, vec![], false),
             span(4, Some(3), 3, vec![kv("db.system", "postgresql")], true),
+            // api calling itself: answered, so not an edge to localhost.
+            span(
+                6,
+                Some(3),
+                3,
+                vec![kv("server.address", "localhost")],
+                false,
+            ),
+            span(7, Some(6), 2, vec![], false),
         ],
+    )
+    .await;
+    // A second call from web to api whose server span never arrived.
+    send(
+        "web",
+        vec![span(8, Some(1), 3, vec![kv("peer.service", "api")], false)],
     )
     .await;
 
@@ -1787,8 +1814,9 @@ async fn graph_shows_which_service_calls_which() {
     assert_eq!(edges[0]["errors"], 1);
     assert_eq!(edges[1]["from"], "web");
     assert_eq!(edges[1]["to"], "api");
+    // Both calls on one edge, and api is not external: it sent spans.
     assert_eq!(edges[1]["external"], false);
-    assert_eq!(edges[1]["calls"], 1);
+    assert_eq!(edges[1]["calls"], 2);
     assert_eq!(edges[1]["duration_ms"]["p50"], 20.0);
 }
 
@@ -1977,6 +2005,100 @@ async fn expect_passes_or_fails_with_reasons() {
 
     assert_eq!(expect("signal=logs&value_min=1").await.0, 400);
     assert_eq!(expect("min=1").await.0, 400);
+}
+
+#[tokio::test]
+async fn a_very_deep_trace_is_cut_into_pieces_and_not_nested_without_end() {
+    let r = start().await;
+    let depth = 3000u32;
+    let id = |n: u32| {
+        let mut v = vec![0u8; 8];
+        v[4..].copy_from_slice(&(n + 1).to_be_bytes());
+        v
+    };
+    let spans = (0..depth)
+        .map(|n| Span {
+            trace_id: vec![8; 16],
+            span_id: id(n),
+            parent_span_id: if n == 0 { Vec::new() } else { id(n - 1) },
+            name: format!("level {n}"),
+            start_time_unix_nano: 1_000_000 + u64::from(n),
+            end_time_unix_nano: 9_000_000,
+            ..Default::default()
+        })
+        .collect();
+    let req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource("api"),
+            scope_spans: vec![ScopeSpans {
+                spans,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    post(&r, "/v1/traces", req.encode_to_vec()).await;
+
+    let path = format!("/api/traces/{}", "08".repeat(16));
+    let t = api(&r, &path).await;
+    let tree = t["tree"].as_array().unwrap();
+    // 3000 levels in pieces of 50.
+    assert_eq!(tree.len(), 60);
+    assert!(tree[0].get("continues").is_none());
+    assert_eq!(tree[1]["name"], "level 50");
+    assert_eq!(tree[1]["continues"], "0000000000000032");
+    assert!(tree[1].get("orphan").is_none());
+    assert_eq!(t["spans"].as_array().unwrap().len(), 3000);
+
+    let text = client()
+        .get(format!("http://{}{path}?format=text", r.api))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(text.lines().count(), 3001);
+}
+
+#[tokio::test]
+async fn overview_judges_a_trace_whole_when_filtered_by_service() {
+    let r = start().await;
+    let span = |id: u8, parent: Option<u8>, error: bool| Span {
+        trace_id: vec![6; 16],
+        span_id: vec![id; 8],
+        parent_span_id: parent.map(|p| vec![p; 8]).unwrap_or_default(),
+        name: format!("span {id}"),
+        status: Some(opentelemetry_proto::tonic::trace::v1::Status {
+            code: if error { 2 } else { 0 },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // web is fine itself; the error is in api, further down the trace.
+    for (service, s) in [
+        ("web", span(1, None, false)),
+        ("api", span(2, Some(1), true)),
+    ] {
+        let req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: resource(service),
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![s],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        post(&r, "/v1/traces", req.encode_to_vec()).await;
+    }
+    let o = api(&r, "/api/overview?service=web").await;
+    let web = &o["services"][0];
+    assert_eq!(web["spans"], json!({ "total": 1, "errors": 0 }));
+    assert_eq!(web["traces"], json!({ "total": 1, "errors": 1 }));
+    let trace = &o["recent_error_traces"][0];
+    assert_eq!(trace["span_count"], 2);
+    assert_eq!(trace["root_name"], "span 1");
 }
 
 #[tokio::test]
