@@ -1549,6 +1549,68 @@ async fn traces_can_be_sorted_by_duration() {
 }
 
 #[tokio::test]
+async fn operations_summarise_spans_by_name() {
+    let r = start().await;
+    let ms = 1_000_000u64;
+    let now = otelmini::model::now_ns();
+    let mut n = 0u8;
+    let mut span = |name: &str, len: u64, error: bool| {
+        n += 1;
+        Span {
+            trace_id: vec![n; 16],
+            span_id: vec![n; 8],
+            name: name.to_owned(),
+            kind: 2,
+            start_time_unix_nano: now,
+            end_time_unix_nano: now + len * ms,
+            status: Some(opentelemetry_proto::tonic::trace::v1::Status {
+                code: if error { 2 } else { 0 },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    };
+    let mut spans: Vec<Span> = (1..=10)
+        .map(|i| span("GET /orders", i * 10, i > 8))
+        .collect();
+    spans.push(span("GET /health", 1, false));
+    let req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource("api"),
+            scope_spans: vec![ScopeSpans {
+                spans,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    post(&r, "/v1/traces", req.encode_to_vec()).await;
+
+    let ops = api(&r, "/api/operations").await;
+    assert_eq!(ops["total"], 2);
+    assert_eq!(ops["items"][0]["name"], "GET /health");
+    let orders = &ops["items"][1];
+    assert_eq!(orders["kind"], "server");
+    assert_eq!(orders["count"], 10);
+    assert_eq!(orders["errors"], 2);
+    assert_eq!(orders["error_rate"], 0.2);
+    assert_eq!(
+        orders["duration_ms"],
+        json!({ "p50": 50.0, "p95": 100.0, "p99": 100.0, "max": 100.0 })
+    );
+    for sort in ["count", "errors", "duration"] {
+        let sorted = api(&r, &format!("/api/operations?sort={sort}&limit=1")).await;
+        assert_eq!(sorted["items"][0]["name"], "GET /orders", "{sort}");
+    }
+    let bad = client()
+        .get(format!("http://{}/api/operations?sort=start", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

@@ -171,11 +171,31 @@ async fn traces(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     if let Some(status) = status {
         items.retain(|t| t["status"] == status.as_str());
     }
+    let sort = match p.sort_by(&["start", "duration"]) {
+        Ok(s) => s,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
     let duration_ms = |t: &Value| t["duration_ms"].as_f64().unwrap_or(0.0);
     items.retain(|t| whole.duration_ok(std::time::Duration::from_secs_f64(duration_ms(t) / 1e3)));
-    if p.sort.as_deref() == Some("duration") {
+    if sort == "duration" {
         items.sort_by(|a, b| duration_ms(b).total_cmp(&duration_ms(a)));
     }
+    let total = items.len();
+    items.truncate(p.limit.unwrap_or(DEFAULT_LIMIT));
+    Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
+}
+
+/// Span statistics per operation.
+async fn operations(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let p = match parse(pairs, &with(SPAN_PARAMS, &["limit", "sort"])) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let sort = match p.sort_by(&["name", "count", "errors", "duration"]) {
+        Ok(s) => s,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let mut items = query::operations(&app.store.spans(|s| p.span(s)), sort);
     let total = items.len();
     items.truncate(p.limit.unwrap_or(DEFAULT_LIMIT));
     Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
@@ -265,6 +285,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/spans", get(spans))
         .route("/api/traces", get(traces))
         .route("/api/traces/{trace_id}", get(trace))
+        .route("/api/operations", get(operations))
         .route("/api/metrics", get(metrics))
         .route("/api/series", get(series))
         .with_state(app)

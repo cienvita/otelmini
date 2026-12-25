@@ -208,12 +208,7 @@ impl Params {
                 "after_seq" => p.after_seq = Some(number(&k, &v)?),
                 "min_duration" => p.min_duration = Some(duration(&v)?),
                 "max_duration" => p.max_duration = Some(duration(&v)?),
-                "sort" => {
-                    if !["start", "duration"].contains(&v.as_str()) {
-                        return Err(format!("bad sort '{v}': expected start or duration"));
-                    }
-                    p.sort = Some(v)
-                }
+                "sort" => p.sort = Some(v),
                 other => return Err(format!("parameter '{other}' is not handled")),
             }
         }
@@ -248,6 +243,19 @@ impl Params {
     pub fn point(&self, p: &MetricPoint) -> bool {
         self.base(p.seq, &p.resource, &p.attributes, p.effective_time())
             && self.name.as_ref().is_none_or(|n| *n == p.name)
+    }
+
+    /// The `sort` value, which must be one of `allowed`; the first is
+    /// the default.
+    pub fn sort_by<'a>(&'a self, allowed: &[&'a str]) -> Result<&'a str, String> {
+        match self.sort.as_deref() {
+            None => Ok(allowed[0]),
+            Some(s) if allowed.contains(&s) => Ok(s),
+            Some(s) => Err(format!(
+                "bad sort '{s}': expected one of {}",
+                allowed.join(", ")
+            )),
+        }
     }
 
     /// Whether a duration is inside `min_duration..=max_duration`.
@@ -415,6 +423,65 @@ pub fn trace_summaries(spans: &[Arc<SpanEntry>]) -> Vec<Json> {
         .collect();
     out.sort_by_key(|t| std::cmp::Reverse(t.0));
     out.into_iter().map(|(_, j)| j).collect()
+}
+
+/// The value at quantile `q` of an ascending list, by nearest rank.
+fn nearest_rank(sorted: &[f64], q: f64) -> f64 {
+    let rank = (q * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+/// Span statistics per service, span name and kind: how many, how many
+/// failed and how long they took. `sort` is `name`, `count`, `errors`
+/// or `duration` (by p95), the last three largest first.
+pub fn operations(spans: &[Arc<SpanEntry>], sort: &str) -> Vec<Json> {
+    let mut groups: BTreeMap<(&str, &str, &str), Vec<&SpanEntry>> = BTreeMap::new();
+    for s in spans {
+        groups
+            .entry((&s.resource.service, &s.name, s.kind))
+            .or_default()
+            .push(s);
+    }
+    let mut out: Vec<Json> = groups
+        .into_iter()
+        .map(|((service, name, kind), spans)| {
+            let mut ms: Vec<f64> = spans
+                .iter()
+                .map(|s| duration_ms(s.start_ns, s.end_ns))
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            let errors = spans
+                .iter()
+                .filter(|s| s.status == SpanStatus::Error)
+                .count();
+            let last = spans.iter().map(|s| s.start_ns).max().unwrap_or(0);
+            json!({
+                "service": service,
+                "name": name,
+                "kind": kind,
+                "count": spans.len(),
+                "errors": errors,
+                "error_rate": errors as f64 / spans.len() as f64,
+                "duration_ms": {
+                    "p50": nearest_rank(&ms, 0.5),
+                    "p95": nearest_rank(&ms, 0.95),
+                    "p99": nearest_rank(&ms, 0.99),
+                    "max": ms[ms.len() - 1],
+                },
+                "last_start": time_json(last),
+            })
+        })
+        .collect();
+    let key = |j: &Json| match sort {
+        "count" => j["count"].as_f64(),
+        "errors" => j["errors"].as_f64(),
+        "duration" => j["duration_ms"]["p95"].as_f64(),
+        _ => None,
+    };
+    if sort != "name" {
+        out.sort_by(|a, b| key(b).unwrap_or(0.0).total_cmp(&key(a).unwrap_or(0.0)));
+    }
+    out
 }
 
 /// Nanoseconds of `[start, end]` not covered by any of `children`.
@@ -912,6 +979,15 @@ mod tests {
         ] {
             assert!(time(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn nearest_rank_picks_an_observed_value() {
+        let v = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        assert_eq!(nearest_rank(&v, 0.5), 5.0);
+        assert_eq!(nearest_rank(&v, 0.95), 10.0);
+        assert_eq!(nearest_rank(&v, 0.0), 1.0);
+        assert_eq!(nearest_rank(&[7.0], 0.99), 7.0);
     }
 
     #[test]
