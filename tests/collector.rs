@@ -1292,6 +1292,64 @@ async fn wait_for_metrics_returns_named_points_and_a_timeout_returns_what_matche
 }
 
 #[tokio::test]
+async fn counter_series_report_a_rate() {
+    use pm::metric::Data;
+    let r = start().await;
+    let t0 = otelmini::model::now_ns() - 60_000_000_000;
+    let second = 1_000_000_000u64;
+    let point = |value: i64, start: u64, at: u64| pm::NumberDataPoint {
+        start_time_unix_nano: start,
+        time_unix_nano: t0 + at * second,
+        value: Some(pm::number_data_point::Value::AsInt(value)),
+        ..Default::default()
+    };
+    let sum = |name: &str, temporality: i32, p: pm::NumberDataPoint| {
+        metric(
+            name,
+            Data::Sum(pm::Sum {
+                data_points: vec![p],
+                aggregation_temporality: temporality,
+                is_monotonic: true,
+            }),
+        )
+    };
+    // Cumulative: 10, then 40, then a restart that has counted 5.
+    for (value, start, at) in [(10, t0, 0), (40, t0, 10), (5, t0 + 15 * second, 20)] {
+        let req = metrics("api", vec![sum("cumulative", 2, point(value, start, at))]);
+        post(&r, "/v1/metrics", req.encode_to_vec()).await;
+    }
+    // Delta: 6 over the first ten seconds, 4 over the next ten.
+    for (value, start, at) in [(6, t0, 10), (4, t0 + 10 * second, 20)] {
+        let req = metrics("api", vec![sum("delta", 1, point(value, start, at))]);
+        post(&r, "/v1/metrics", req.encode_to_vec()).await;
+    }
+    let gauge = Data::Gauge(pm::Gauge {
+        data_points: vec![point(1, 0, 0)],
+    });
+    post(
+        &r,
+        "/v1/metrics",
+        metrics("api", vec![metric("gauge", gauge)]).encode_to_vec(),
+    )
+    .await;
+
+    let rate = |name: &str| {
+        let r = &r;
+        let path = format!("/api/series?name={name}");
+        async move { api(r, &path).await["items"][0]["rate"].clone() }
+    };
+    let c = rate("cumulative").await;
+    assert_eq!(c["increase"], 35.0);
+    assert_eq!(c["window_s"], 20.0);
+    assert_eq!(c["per_second"], 1.75);
+    let d = rate("delta").await;
+    assert_eq!(d["increase"], 10.0);
+    assert_eq!(d["window_s"], 20.0);
+    assert_eq!(d["per_second"], 0.5);
+    assert!(rate("gauge").await.is_null());
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

@@ -613,6 +613,70 @@ pub fn metric_list(points: &[Arc<MetricPoint>]) -> Vec<Json> {
         .collect()
 }
 
+/// What a rate is taken over: the value of a monotonic sum, or the
+/// number of observations of a histogram.
+fn counter_value(p: &MetricPoint) -> Option<f64> {
+    match &p.data {
+        PointData::Number(Some(n)) if p.kind == MetricKind::Sum && p.monotonic == Some(true) => {
+            Some(match *n {
+                Number::Int(i) => i as f64,
+                Number::Double(d) => d,
+            })
+        }
+        PointData::Histogram { count, .. } | PointData::ExpHistogram { count, .. } => {
+            Some(*count as f64)
+        }
+        _ => None,
+    }
+}
+
+/// How much a counter series grew over its points and how fast. Null
+/// for other kinds, and for a cumulative series with a single point.
+fn rate(pts: &[&MetricPoint]) -> Json {
+    let Some(values) = pts
+        .iter()
+        .map(|p| counter_value(p))
+        .collect::<Option<Vec<f64>>>()
+    else {
+        return Json::Null;
+    };
+    let (first, last) = (pts[0], pts[pts.len() - 1]);
+    let (increase, from_ns) = if last.temporality == Some("delta") {
+        // Each delta point is growth since its own start time.
+        let from = if first.start_ns != 0 {
+            first.start_ns
+        } else {
+            first.effective_time()
+        };
+        (values.iter().sum::<f64>(), from)
+    } else {
+        if pts.len() < 2 {
+            return Json::Null;
+        }
+        let mut increase = 0.0;
+        for i in 1..pts.len() {
+            let restarted = pts[i - 1].start_ns != 0 && pts[i].start_ns > pts[i - 1].start_ns;
+            // After a restart the counter began again from zero.
+            increase += if restarted || values[i] < values[i - 1] {
+                values[i]
+            } else {
+                values[i] - values[i - 1]
+            };
+        }
+        (increase, first.effective_time())
+    };
+    let window_ns = last.effective_time().saturating_sub(from_ns);
+    if window_ns == 0 {
+        return Json::Null;
+    }
+    let window_s = window_ns as f64 / 1e9;
+    json!({
+        "increase": increase,
+        "window_s": window_s,
+        "per_second": increase / window_s,
+    })
+}
+
 /// Points grouped into series by service, metric name, resource, scope
 /// and attribute set. Each series carries its latest point and up to
 /// `max_points` recent ones.
@@ -646,6 +710,7 @@ pub fn series_list(points: &[Arc<MetricPoint>], quantiles: &[f64], max_points: u
                 "scope": latest.scope.name,
                 "point_count": pts.len(),
                 "resets": if latest.temporality == Some("cumulative") { json!(resets) } else { Json::Null },
+                "rate": rate(&pts),
                 "latest": latest.to_json(quantiles),
                 "points": tail.iter().map(|p| p.to_json(quantiles)).collect::<Vec<_>>(),
             })

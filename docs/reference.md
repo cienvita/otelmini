@@ -149,6 +149,14 @@ Histogram and exponential histogram points carry `count`, `sum` and a
 Cumulative series report `resets`, the number of times the start time
 moved forward among the stored points.
 
+Monotonic sums and histograms report `rate`: `increase` over the points
+selected, the `window_s` they span, and `per_second`. For a histogram it
+is the rate of observations. A restart of a cumulative series counts
+from zero again and does not show as a drop. Bound the window with
+`since`, for example `since=1m` for the rate over the last minute. It is
+null for gauges, summaries and non-monotonic sums, and for a cumulative
+series with one point.
+
 Examples:
 
     curl 'localhost:4319/api/logs?service=api&severity=error&since=5m'
