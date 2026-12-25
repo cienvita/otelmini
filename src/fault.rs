@@ -2,6 +2,7 @@
 //! admin listener is never affected.
 
 use crate::status::RpcStatus;
+use crate::store::Signal;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -56,11 +57,30 @@ pub struct FaultSpec {
     /// `refuse`, which works on connections.
     #[serde(default)]
     pub times: Option<u64>,
+    /// Apply to requests of this signal only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<Signal>,
+    /// Count `times` for each signal on its own, so every signal sees
+    /// the fault that many times whatever order the requests come in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub per_signal: bool,
+}
+
+impl FaultSpec {
+    fn none() -> Self {
+        FaultSpec {
+            fault: Fault::None,
+            times: None,
+            signal: None,
+            per_signal: false,
+        }
+    }
 }
 
 struct Active {
     spec: FaultSpec,
-    remaining: AtomicU64,
+    /// One counter per signal with `per_signal`, otherwise the first.
+    remaining: [AtomicU64; 3],
 }
 
 pub struct Faults {
@@ -75,20 +95,17 @@ impl Default for Faults {
 }
 
 fn active(spec: FaultSpec) -> Arc<Active> {
+    let times = spec.times.unwrap_or(0);
     Arc::new(Active {
-        remaining: AtomicU64::new(spec.times.unwrap_or(0)),
+        remaining: std::array::from_fn(|_| AtomicU64::new(times)),
         spec,
     })
 }
 
 impl Faults {
     pub fn new() -> Self {
-        let none = FaultSpec {
-            fault: Fault::None,
-            times: None,
-        };
         Faults {
-            tx: watch::channel(active(none)).0,
+            tx: watch::channel(active(FaultSpec::none())).0,
             generation: watch::channel(0).0,
         }
     }
@@ -109,18 +126,23 @@ impl Faults {
         if spec.times == Some(0) {
             return Err("times must be at least 1".to_owned());
         }
-        if spec.times.is_some() && spec.fault == Fault::Refuse {
-            return Err("times does not apply to refuse".to_owned());
+        if spec.fault == Fault::Refuse
+            && (spec.times.is_some() || spec.signal.is_some() || spec.per_signal)
+        {
+            return Err(
+                "times, signal and per_signal do not apply to refuse, which closes the port"
+                    .to_owned(),
+            );
+        }
+        if spec.per_signal && spec.times.is_none() {
+            return Err("per_signal needs times".to_owned());
         }
         self.replace(spec);
         Ok(())
     }
 
     pub fn clear(&self) {
-        self.replace(FaultSpec {
-            fault: Fault::None,
-            times: None,
-        });
+        self.replace(FaultSpec::none());
     }
 
     fn replace(&self, spec: FaultSpec) {
@@ -140,18 +162,35 @@ impl Faults {
     pub fn current(&self) -> Json {
         let a = self.tx.borrow().clone();
         let mut j = serde_json::to_value(&a.spec).unwrap_or_else(|_| json!({}));
+        let left = |i: usize| a.remaining[i].load(Ordering::Relaxed);
         if a.spec.times.is_some() {
-            j["remaining"] = json!(a.remaining.load(Ordering::Relaxed));
+            j["remaining"] = if a.spec.per_signal {
+                let mut m = serde_json::Map::new();
+                for s in Signal::ALL {
+                    m.insert(s.as_str().to_owned(), json!(left(s as usize)));
+                }
+                Json::Object(m)
+            } else {
+                json!(left(0))
+            };
         }
         j
     }
 
     /// The fault to apply to one request, using up one of `times`.
-    fn take(&self) -> Fault {
+    /// `signal` is None for a path that is not an OTLP export.
+    fn take(&self, signal: Option<Signal>) -> Fault {
         let a = self.tx.borrow().clone();
+        if a.spec.signal.is_some() && a.spec.signal != signal {
+            return Fault::None;
+        }
+        let counter = match (a.spec.per_signal, signal) {
+            (false, _) => 0,
+            (true, Some(s)) => s as usize,
+            (true, None) => return Fault::None,
+        };
         if a.spec.times.is_some() {
-            let used = a
-                .remaining
+            let used = a.remaining[counter]
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
             if used.is_err() {
                 return Fault::None;
@@ -180,7 +219,7 @@ pub async fn inject(State(l): State<FaultLayer>, req: Request, next: Next) -> Re
                 .to_ascii_lowercase()
                 .starts_with("application/json")
         });
-    match l.faults.take() {
+    match l.faults.take(Signal::from_path(req.uri().path())) {
         Fault::None | Fault::Refuse => next.run(req).await,
         Fault::Hang => {
             // The accept loop drops every connection when the mode changes,

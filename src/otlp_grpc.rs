@@ -115,15 +115,7 @@ async fn account(
     next: Next,
 ) -> HttpResponse {
     let path = req.uri().path().to_owned();
-    let signal = if path.contains(".logs.") {
-        Some(Signal::Logs)
-    } else if path.contains(".metrics.") {
-        Some(Signal::Metrics)
-    } else if path.contains(".trace.") {
-        Some(Signal::Traces)
-    } else {
-        None
-    };
+    let signal = Signal::from_path(&path);
     let sender = peer.sender();
     let gzip = req
         .headers()

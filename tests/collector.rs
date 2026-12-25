@@ -1350,6 +1350,66 @@ async fn counter_series_report_a_rate() {
 }
 
 #[tokio::test]
+async fn fault_can_be_limited_to_one_signal() {
+    let r = start().await;
+    set_fault(
+        &r,
+        json!({ "mode": "status", "status": 503, "signal": "traces" }),
+    )
+    .await;
+    let logs = post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    assert_eq!(logs.status(), 200);
+    let traces = post(&r, "/v1/traces", Vec::new()).await;
+    assert_eq!(traces.status(), 503);
+    assert_eq!(api(&r, "/api/fault").await["signal"], "traces");
+
+    // Over gRPC the signal comes from the method path.
+    let mut grpc = LogsServiceClient::connect(format!("http://{}", r.grpc))
+        .await
+        .unwrap();
+    grpc.export(sample_logs()).await.unwrap();
+}
+
+#[tokio::test]
+async fn fault_times_can_count_for_each_signal() {
+    let r = start().await;
+    set_fault(
+        &r,
+        json!({ "mode": "status", "status": 503, "times": 1, "per_signal": true }),
+    )
+    .await;
+    // Two log requests first: only one of them uses up the logs count.
+    for (path, want) in [
+        ("/v1/logs", 503),
+        ("/v1/logs", 200),
+        ("/v1/traces", 503),
+        ("/v1/metrics", 503),
+        ("/v1/traces", 200),
+    ] {
+        let resp = post(&r, path, Vec::new()).await;
+        assert_eq!(resp.status(), want, "{path}");
+    }
+    assert_eq!(
+        api(&r, "/api/fault").await["remaining"],
+        json!({ "logs": 0, "metrics": 0, "traces": 0 })
+    );
+
+    for bad in [
+        json!({ "mode": "status", "status": 503, "per_signal": true }),
+        json!({ "mode": "refuse", "signal": "logs" }),
+        json!({ "mode": "hang", "signal": "profiles" }),
+    ] {
+        let resp = client()
+            .put(format!("http://{}/api/fault", r.api))
+            .body(bad.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{bad}");
+    }
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

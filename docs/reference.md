@@ -205,8 +205,15 @@ Faults apply to both OTLP listeners and never to port 4319.
 | `{"mode":"redirect","location":"http://..."}` | Answer 307 with `Location`, storing nothing |
 
 Add `"times": N` to apply a fault to the next N requests and then return
-to normal, for example to test that a sender retries. It does not apply
-to `refuse`.
+to normal, for example to test that a sender retries.
+
+Add `"signal": "logs"` (or `metrics`, `traces`) to apply a fault to that
+signal only. Add `"per_signal": true` with `times` to count for each
+signal on its own: `{"mode":"status","status":503,"times":1,
+"per_signal":true}` refuses the first request of every signal, in
+whatever order they arrive. `GET /api/fault` shows what is `remaining`.
+
+None of the three applies to `refuse`, which closes the port.
 
 Over gRPC, `status` becomes RESOURCE_EXHAUSTED for 429 and UNAVAILABLE
 otherwise, with a `RetryInfo` detail when `retry_after_s` is set.

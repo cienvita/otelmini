@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Signal {
     Logs,
     Metrics,
@@ -19,6 +20,20 @@ pub enum Signal {
 
 impl Signal {
     pub const ALL: [Signal; 3] = [Signal::Logs, Signal::Metrics, Signal::Traces];
+
+    /// The signal an export request is for, from its OTLP/HTTP path
+    /// (`/v1/logs`) or its gRPC method path.
+    pub fn from_path(path: &str) -> Option<Signal> {
+        if path == "/v1/logs" || path.contains(".logs.") {
+            Some(Signal::Logs)
+        } else if path == "/v1/metrics" || path.contains(".metrics.") {
+            Some(Signal::Metrics)
+        } else if path == "/v1/traces" || path.contains(".trace.") {
+            Some(Signal::Traces)
+        } else {
+            None
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {

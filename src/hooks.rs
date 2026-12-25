@@ -30,7 +30,7 @@ async fn set_fault(State(app): State<Arc<App>>, body: String) -> Response {
                 format!(
                     "bad fault: {e}. mode is one of none, refuse, hang, slow (delay_ms), \
                      close, status (status, retry_after_s), redirect (location, status); \
-                     times is optional"
+                     times, signal (logs, metrics, traces) and per_signal are optional"
                 ),
             );
         }
