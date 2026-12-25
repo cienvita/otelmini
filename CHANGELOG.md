@@ -14,6 +14,13 @@ Added
 * Faults take `signal` and `per_signal`.
 * `since` and `until` accept a UTC offset.
 * The SDK checks cover retry after a 503.
+* `/api/traces/{trace_id}` includes the logs of the trace.
+* `min_duration` and `max_duration` for spans and traces, and
+  `sort=duration` for traces.
+* `/api/operations`: span statistics per service and span name.
+* `/api/logs/patterns`: logs grouped by message pattern.
+* `/api/graph`: which service calls which.
+* `format=text` for logs and for one trace.
 
 Changed
 
