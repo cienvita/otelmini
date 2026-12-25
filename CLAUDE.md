@@ -29,6 +29,9 @@ results table in `sdk-checks/README.md` when SDK versions change.
   its own lock so lines stay in sequence order.
 * `fault.rs` holds the request level faults as one middleware for both
   listeners.
+* `ui.html` is the page served at `/` on the admin port: one file with
+  its CSS and JavaScript inline, compiled in with `include_str!`. It
+  only calls the API, and puts data in through text nodes, never HTML.
 * `api.rs` and `hooks.rs` are the admin port; `query.rs` has the filters
   and aggregations they use.
 

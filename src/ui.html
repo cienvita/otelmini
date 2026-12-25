@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>otelmini</title>
+<style>
+:root {
+  --paper: #eef1f4; --surface: #ffffff; --ink: #16202b; --muted: #5b6875;
+  --line: #d5dbe1; --accent: #0b6e99; --accent-soft: #dcecf3;
+  --error: #b3261e; --error-soft: #f7e2e0; --warn: #8f5600; --warn-soft: #f6ead3; --ok: #1e7a46;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+  --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #10171e; --surface: #18222c; --ink: #e3e9ef; --muted: #93a1ae;
+    --line: #2b3945; --accent: #5cb8dd; --accent-soft: #16323f;
+    --error: #ff8a80; --error-soft: #3a1d1b; --warn: #e5b05a; --warn-soft: #33290f; --ok: #6fcf97;
+  }
+}
+* { box-sizing: border-box; }
+html { font: 14px/1.45 var(--sans); color: var(--ink); background: var(--paper); }
+body { margin: 0; display: grid; grid-template-columns: 11.5rem 1fr; grid-template-rows: auto 1fr; min-height: 100vh; }
+header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: center;
+  padding: .55rem 1rem; background: var(--surface); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 1.05rem; margin: 0 .5rem 0 0; font-weight: 650; letter-spacing: -.01em; }
+header label { color: var(--muted); display: flex; gap: .35rem; align-items: center; }
+#state { margin-left: auto; display: flex; gap: .6rem; align-items: center; color: var(--muted); }
+.dot { width: .6rem; height: .6rem; border-radius: 50%; background: var(--ok); display: inline-block; }
+.dot.bad { background: var(--error); }
+nav { padding: .75rem .5rem; border-right: 1px solid var(--line); }
+nav a { display: block; padding: .4rem .65rem; border-radius: 4px; color: var(--ink); text-decoration: none; }
+nav a:hover { background: var(--accent-soft); }
+nav a[aria-current] { background: var(--accent); color: var(--surface); }
+main { padding: 1rem 1.25rem 3rem; min-width: 0; }
+h2 { font-size: 1.25rem; margin: 0 0 .75rem; font-weight: 650; letter-spacing: -.01em; }
+h3 { font-size: 1rem; margin: 1.5rem 0 .5rem; font-weight: 650; }
+a { color: var(--accent); }
+select, input, button { font: inherit; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 4px; padding: .3rem .5rem; }
+button { cursor: pointer; }
+button.primary { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+button.danger { color: var(--error); border-color: var(--error); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.bar { display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center; margin-bottom: .75rem; }
+.bar label { color: var(--muted); display: flex; gap: .35rem; align-items: center; }
+.sheet { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .35rem .65rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 550; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+tbody tr.pick { cursor: pointer; }
+tbody tr.pick:hover { background: var(--accent-soft); }
+.data { font-family: var(--mono); font-size: .9em; overflow-wrap: anywhere; }
+td.data { min-width: 14rem; }
+.muted { color: var(--muted); }
+.err { color: var(--error); }
+.warn { color: var(--warn); }
+.tag { display: inline-block; padding: 0 .4rem; border-radius: 3px; font-size: .85em; white-space: nowrap; }
+.tag.err { background: var(--error-soft); }
+.tag.warn { background: var(--warn-soft); }
+.empty { padding: 1.5rem; color: var(--muted); }
+pre { font: .9em/1.45 var(--mono); margin: 0; padding: .65rem .8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.detail td { background: var(--paper); }
+.facts { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; margin: 0 0 .9rem; }
+.facts div span { color: var(--muted); margin-right: .35rem; }
+/* The trace waterfall: one row per span, bars on a shared time axis. */
+.wf { display: grid; grid-template-columns: minmax(12rem, 32%) 1fr 5.5rem; }
+.wf > div { padding: .2rem .65rem; border-bottom: 1px solid var(--line); min-width: 0; }
+.wf .head { color: var(--muted); font-weight: 550; }
+.wf .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.wf .name small { color: var(--muted); margin-left: .4rem; }
+.wf .lane { position: relative; padding: 0; background:
+  repeating-linear-gradient(to right, transparent 0, transparent calc(25% - 1px), var(--line) calc(25% - 1px), var(--line) 25%); }
+.wf .span { position: absolute; top: .35rem; height: .8rem; border-radius: 2px; min-width: 2px; }
+.wf .span.err { outline: 2px solid var(--error); outline-offset: 1px; }
+.wf .self { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--ink); opacity: .55; border-radius: 0 0 2px 2px; }
+.wf .sel { background: var(--accent-soft); }
+.key { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin: .6rem 0; color: var(--muted); }
+.key i { display: inline-block; width: .8rem; height: .8rem; border-radius: 2px; margin-right: .3rem; vertical-align: -.1rem; }
+.meter { display: inline-block; height: .5rem; background: var(--accent); border-radius: 2px; vertical-align: middle; margin-right: .4rem; }
+.exc { padding: .7rem .9rem; border-bottom: 1px solid var(--line); }
+.exc:last-child { border-bottom: 0; }
+.exc pre { padding: .4rem 0 0; color: var(--muted); }
+form.fault { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: .6rem 1rem; padding: .9rem; }
+form.fault label { display: grid; gap: .2rem; color: var(--muted); }
+#problem { background: var(--error-soft); color: var(--error); padding: .5rem .8rem; border-radius: 4px; margin-bottom: .75rem; }
+@media (max-width: 720px) {
+  body { grid-template-columns: 1fr; }
+  nav { display: flex; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--line); padding: .35rem .5rem; }
+  .wf { grid-template-columns: 9rem 1fr 4.5rem; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>otelmini</h1>
+  <label>Service <select id="service"><option value="">All services</option></select></label>
+  <label>Time <select id="since">
+    <option value="">Everything stored</option><option value="5m">Last 5 minutes</option>
+    <option value="15m">Last 15 minutes</option><option value="1h">Last hour</option>
+  </select></label>
+  <label><input type="checkbox" id="live"> Refresh every 5 s</label>
+  <button id="reload">Refresh</button>
+  <div id="state"><span id="fault"></span><span><i class="dot" id="dot"></i> <span id="ready">checking</span></span></div>
+</header>
+<nav id="nav" aria-label="Views"></nav>
+<main><div id="problem" hidden></div><div id="view"></div></main>
+<script>
+"use strict";
+// Telemetry is untrusted text. Everything goes in through text nodes;
+// nothing here builds HTML from data.
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "style") e.style.cssText = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid.nodeType ? kid : String(kid));
+  return e;
+}
+const $ = (id) => document.getElementById(id);
+const VIEWS = [["overview", "Overview"], ["logs", "Logs"], ["traces", "Traces"], ["operations", "Operations"],
+  ["metrics", "Metrics"], ["exceptions", "Exceptions"], ["changes", "Changes"], ["faults", "Faults"]];
+
+async function call(path, options) {
+  const r = await fetch(path, options);
+  const text = await r.text();
+  let body = text;
+  try { body = JSON.parse(text); } catch (_) { /* a plain text answer */ }
+  if (!r.ok) throw new Error((body && body.error) || text || (r.status + " " + r.statusText));
+  return body;
+}
+// The filters in the header, as query parameters.
+function scope(extra) {
+  const p = new URLSearchParams();
+  if ($("service").value) p.set("service", $("service").value);
+  if ($("since").value) p.set("since", $("since").value);
+  for (const [k, v] of Object.entries(extra || {})) if (v !== "" && v != null && v !== false) p.set(k, v);
+  const s = p.toString();
+  return s ? "?" + s : "";
+}
+const clock = (t) => t ? new Date(t).toLocaleTimeString([], { hour12: false }) + "." + String(t).slice(20, 23) : "-";
+const num = (n) => n == null ? "-" : Number(n).toLocaleString();
+const dur = (ms) => ms == null ? "-" : ms >= 1000 ? (ms / 1000).toFixed(2) + " s" : ms >= 10 ? ms.toFixed(0) + " ms" : ms.toFixed(2) + " ms";
+const show = (v) => typeof v === "string" ? v : JSON.stringify(v);
+const pairs = (o) => Object.entries(o || {}).map(([k, v]) => k + "=" + show(v)).join(" ");
+function sevClass(n, text) {
+  const t = String(text || "").toUpperCase();
+  if (n >= 17 || t.startsWith("ERR") || t.startsWith("FATAL")) return "err";
+  if (n >= 13 || t.startsWith("WARN")) return "warn";
+  return "";
+}
+function table(cols, rows, onPick) {
+  if (!rows.length) return h("div", { class: "sheet" }, h("div", { class: "empty" }, "Nothing matches. Send some telemetry, or widen the service and time filters."));
+  return h("div", { class: "sheet" }, h("table", null,
+    h("thead", null, h("tr", null, cols.map((c) => h("th", { class: c.n ? "n" : null }, c.title)))),
+    h("tbody", null, rows.map((r) => h("tr", { class: onPick ? "pick" : null, tabindex: onPick ? 0 : null,
+      onclick: onPick && ((ev) => onPick(r, ev.currentTarget)),
+      onkeydown: onPick && ((ev) => { if (ev.key === "Enter") onPick(r, ev.currentTarget); }) },
+      cols.map((c) => h("td", { class: (c.n ? "n " : "") + (c.cls || "") }, c.cell(r))))))));
+}
+// Opens or closes a row of details under a table row.
+function toggleDetail(row, build) {
+  const next = row.nextElementSibling;
+  if (next && next.classList.contains("detail")) { next.remove(); return; }
+  row.after(h("tr", { class: "detail" }, h("td", { colspan: row.children.length }, build())));
+}
+const traceLink = (id) => id ? h("a", { href: "#/trace/" + id, class: "data", onclick: (e) => e.stopPropagation() }, id.slice(0, 8)) : "";
+
+const views = {
+  async overview(root) {
+    const [o, g] = await Promise.all([call("/api/overview" + scope()), call("/api/graph" + ($("since").value ? "?since=" + $("since").value : ""))]);
+    root.append(h("h2", null, "Overview"));
+    root.append(table([
+      { title: "Service", cell: (s) => s.service },
+      { title: "Last seen", cell: (s) => clock(s.last_seen) },
+      { title: "Logs", n: 1, cell: (s) => num(s.logs.total) },
+      { title: "Log errors", n: 1, cell: (s) => h("span", { class: s.logs.errors ? "err" : "muted" }, num(s.logs.errors)) },
+      { title: "Warnings", n: 1, cell: (s) => h("span", { class: s.logs.warnings ? "warn" : "muted" }, num(s.logs.warnings)) },
+      { title: "Spans", n: 1, cell: (s) => num(s.spans.total) },
+      { title: "Traces", n: 1, cell: (s) => num(s.traces.total) },
+      { title: "Failed traces", n: 1, cell: (s) => h("span", { class: s.traces.errors ? "err" : "muted" }, num(s.traces.errors)) },
+      { title: "Metrics", n: 1, cell: (s) => num(s.metrics.names) },
+    ], o.services));
+    const refused = Object.entries(o.rejected || {}).filter(([, r]) => r.requests || r.records);
+    if (refused.length) root.append(h("p", { class: "warn" }, "Refused on the way in: " +
+      refused.map(([s, r]) => s + " " + num(r.requests) + " requests, " + num(r.records) + " records").join("; ") + "."));
+    root.append(h("h3", null, "Latest failed traces"));
+    root.append(table([
+      { title: "Started", cell: (t) => clock(t.start) },
+      { title: "Trace", cell: (t) => t.root_name || "(no root span)" },
+      { title: "Service", cell: (t) => t.root_service || "" },
+      { title: "Spans", n: 1, cell: (t) => num(t.span_count) },
+      { title: "Took", n: 1, cell: (t) => dur(t.duration_ms) },
+    ], o.recent_error_traces, (t) => { location.hash = "#/trace/" + t.trace_id; }));
+    root.append(h("h3", null, "Latest error logs"));
+    root.append(table([
+      { title: "Time", cell: (l) => clock(l.time) },
+      { title: "Service", cell: (l) => l.service },
+      { title: "Message", cls: "data", cell: (l) => show(l.body) },
+      { title: "Trace", cell: (l) => traceLink(l.trace_id) },
+    ], o.recent_error_logs));
+    root.append(h("h3", null, "Who calls whom"));
+    root.append(table([
+      { title: "From", cell: (e) => e.from },
+      { title: "To", cell: (e) => [e.to, e.external ? h("span", { class: "muted" }, " (sends no spans itself)") : ""] },
+      { title: "Calls", n: 1, cell: (e) => num(e.calls) },
+      { title: "Failed", n: 1, cell: (e) => h("span", { class: e.errors ? "err" : "muted" }, num(e.errors)) },
+      { title: "Median", n: 1, cell: (e) => dur(e.duration_ms.p50) },
+      { title: "95th", n: 1, cell: (e) => dur(e.duration_ms.p95) },
+    ], g.edges));
+  },
+
+  async logs(root, q) {
+    const grouped = q.get("group") === "1";
+    const sev = q.get("severity") || "", find = q.get("q") || "";
+    const go = (change) => { location.hash = "#/logs?" + new URLSearchParams({ severity: sev, q: find, group: grouped ? "1" : "", ...change }); };
+    root.append(h("h2", null, "Logs"));
+    const box = h("input", { type: "search", value: find, placeholder: "Text in the message", "aria-label": "Text in the message",
+      onkeydown: (e) => { if (e.key === "Enter") go({ q: e.target.value }); } });
+    root.append(h("div", { class: "bar" },
+      h("label", null, "Severity ", h("select", { onchange: (e) => go({ severity: e.target.value }) },
+        [["", "Any"], ["warn", "Warnings and worse"], ["error", "Errors and worse"]].map(([v, t]) => h("option", { value: v, selected: v === sev }, t)))),
+      box, h("button", { onclick: () => go({ q: box.value }) }, "Search"),
+      h("label", null, h("input", { type: "checkbox", checked: grouped, onchange: (e) => go({ group: e.target.checked ? "1" : "" }) }), " Group similar messages")));
+    if (grouped) {
+      const r = await call("/api/logs/patterns" + scope({ severity: sev, q: find, limit: 200 }));
+      root.append(table([
+        { title: "Count", n: 1, cell: (p) => num(p.count) },
+        { title: "Severity", cell: (p) => h("span", { class: "tag " + sevClass(0, p.severity) }, p.severity || "-") },
+        { title: "Message, with what varies masked", cls: "data", cell: (p) => p.pattern },
+        { title: "Services", cell: (p) => (p.services || []).join(", ") },
+        { title: "Last", cell: (p) => clock(p.last) },
+      ], r.items, (p, row) => toggleDetail(row, () => h("pre", null, "Latest example\n" + show(p.example.body)))));
+      return;
+    }
+    const r = await call("/api/logs" + scope({ severity: sev, q: find, limit: 300 }));
+    root.append(h("p", { class: "muted" }, "Showing " + num(r.returned) + " of " + num(r.total) + ", newest first."));
+    root.append(table([
+      { title: "Time", cell: (l) => clock(l.time || l.received) },
+      { title: "Severity", cell: (l) => h("span", { class: "tag " + sevClass(l.severity_number, l.severity_text) }, l.severity_text || l.severity_number || "-") },
+      { title: "Service", cell: (l) => l.service },
+      { title: "Message", cls: "data", cell: (l) => [show(l.body), " ", h("span", { class: "muted" }, pairs(l.attributes))] },
+      { title: "Trace", cell: (l) => traceLink(l.trace_id) },
+    ], r.items.slice().reverse(), (l, row) => toggleDetail(row, () => h("pre", null, JSON.stringify(l, null, 2)))));
+  },
+
+  async traces(root, q) {
+    const sort = q.get("sort") || "", min = q.get("min") || "";
+    const go = (change) => { location.hash = "#/traces?" + new URLSearchParams({ sort, min, ...change }); };
+    root.append(h("h2", null, "Traces"));
+    root.append(h("div", { class: "bar" },
+      h("label", null, "Order ", h("select", { onchange: (e) => go({ sort: e.target.value }) },
+        [["", "Newest first"], ["duration", "Slowest first"]].map(([v, t]) => h("option", { value: v, selected: v === sort }, t)))),
+      h("label", null, "Took at least ", h("select", { onchange: (e) => go({ min: e.target.value }) },
+        [["", "any time"], ["100ms", "100 ms"], ["500ms", "500 ms"], ["1s", "1 s"]].map(([v, t]) => h("option", { value: v, selected: v === min }, t))))));
+    const r = await call("/api/traces" + scope({ sort, min_duration: min, limit: 200 }));
+    const longest = Math.max(1, ...r.items.map((t) => t.duration_ms));
+    root.append(table([
+      { title: "Started", cell: (t) => clock(t.start) },
+      { title: "Trace", cell: (t) => [t.root_name || "(no root span)", t.status === "error" ? h("span", { class: "tag err" }, "failed") : ""] },
+      { title: "Services", cell: (t) => (t.services || []).join(", ") },
+      { title: "Spans", n: 1, cell: (t) => num(t.span_count) },
+      { title: "Took", cell: (t) => [h("span", { class: "meter", style: "width:" + (t.duration_ms / longest * 8).toFixed(2) + "rem" }), dur(t.duration_ms)] },
+    ], r.items, (t) => { location.hash = "#/trace/" + t.trace_id; }));
+  },
+
+  async trace(root, q, id) {
+    const t = await call("/api/traces/" + encodeURIComponent(id));
+    root.append(h("p", null, h("a", { href: "#/traces" }, "All traces")));
+    root.append(h("h2", null, t.root_name || "Trace " + id.slice(0, 8)));
+    root.append(h("div", { class: "facts" },
+      h("div", null, h("span", null, "Started"), clock(t.start)),
+      h("div", null, h("span", null, "Took"), dur(t.duration_ms)),
+      h("div", null, h("span", null, "Spans"), num(t.span_count)),
+      h("div", null, h("span", null, "Failed spans"), h("b", { class: t.error_count ? "err" : null }, num(t.error_count))),
+      h("div", null, h("span", null, "Id"), h("span", { class: "data" }, t.trace_id))));
+    const services = [...new Set(t.spans.map((s) => s.service))].sort();
+    const colour = (svc) => "hsl(" + ((services.indexOf(svc) * 137 + 200) % 360) + " 55% 50%)";
+    const byId = new Map(t.spans.map((s) => [s.span_id, s]));
+    const total = Math.max(t.duration_ms, 0.001);
+    const rows = [];
+    (function walk(nodes, depth) { for (const n of nodes) { rows.push([n, depth]); walk(n.children || [], depth + 1); } })(t.tree, 0);
+    root.append(h("div", { class: "key" }, services.map((s) => h("span", null, h("i", { style: "background:" + colour(s) }), s)),
+      h("span", null, "Thin strip under a bar: time spent in the span itself")));
+    const panel = h("div", null);
+    const wf = h("div", { class: "wf sheet" },
+      h("div", { class: "head" }, "Span"), h("div", { class: "head" }, "0 to " + dur(total)), h("div", { class: "head n" }, "Took"));
+    for (const [n, depth] of rows) {
+      const cells = [
+        h("div", { class: "name", style: "padding-left:" + (0.65 + depth * 0.9) + "rem", tabindex: 0, title: n.name },
+          n.name, h("small", null, n.service + (n.orphan ? ", parent not stored" : "") + (n.continues ? ", continues a deeper branch" : ""))),
+        h("div", { class: "lane" }, h("div", { class: "span" + (n.status === "error" ? " err" : ""),
+          style: "left:" + (n.offset_ms / total * 100).toFixed(3) + "%;width:" + (n.duration_ms / total * 100).toFixed(3) + "%;background:" + colour(n.service) },
+          h("div", { class: "self", style: "width:" + (n.duration_ms ? Math.min(100, n.self_ms / n.duration_ms * 100) : 0).toFixed(2) + "%" }))),
+        h("div", { class: "n" + (n.status === "error" ? " err" : "") }, dur(n.duration_ms)),
+      ];
+      const pick = () => {
+        wf.querySelectorAll(".sel").forEach((e) => e.classList.remove("sel"));
+        cells.forEach((c) => c.classList.add("sel"));
+        const s = byId.get(n.span_id) || {};
+        panel.replaceChildren(h("h3", null, n.name), h("div", { class: "facts" },
+          h("div", null, h("span", null, "Service"), n.service), h("div", null, h("span", null, "Kind"), n.kind),
+          h("div", null, h("span", null, "Starts at"), dur(n.offset_ms)), h("div", null, h("span", null, "Took"), dur(n.duration_ms)),
+          h("div", null, h("span", null, "In itself"), dur(n.self_ms)),
+          h("div", null, h("span", null, "Status"), h("span", { class: n.status === "error" ? "err" : null }, n.status + (s.status_message ? ": " + s.status_message : "")))),
+          h("div", { class: "sheet" }, h("pre", null, JSON.stringify({ attributes: s.attributes, events: s.events, links: s.links, resource: s.resource, scope: s.scope }, null, 2))));
+      };
+      cells[0].addEventListener("click", pick);
+      cells[0].addEventListener("keydown", (e) => { if (e.key === "Enter") pick(); });
+      wf.append(...cells);
+    }
+    root.append(wf, panel);
+    root.append(h("h3", null, "Logs written during this trace"));
+    root.append(table([
+      { title: "Time", cell: (l) => clock(l.time || l.received) },
+      { title: "Severity", cell: (l) => h("span", { class: "tag " + sevClass(l.severity_number, l.severity_text) }, l.severity_text || "-") },
+      { title: "Service", cell: (l) => l.service },
+      { title: "Message", cls: "data", cell: (l) => [show(l.body), " ", h("span", { class: "muted" }, pairs(l.attributes))] },
+    ], t.logs || []));
+  },
+
+  async operations(root) {
+    const [ops, slow] = await Promise.all([call("/api/operations" + scope({ sort: "duration", limit: 200 })), call("/api/spans/slow" + scope({ limit: 50 }))]);
+    root.append(h("h2", null, "Operations"));
+    root.append(table([
+      { title: "Service", cell: (o) => o.service },
+      { title: "Operation", cell: (o) => [o.name, " ", h("span", { class: "muted" }, o.kind)] },
+      { title: "Calls", n: 1, cell: (o) => num(o.count) },
+      { title: "Failed", n: 1, cell: (o) => h("span", { class: o.errors ? "err" : "muted" }, num(o.errors) + (o.errors ? " (" + (o.error_rate * 100).toFixed(0) + "%)" : "")) },
+      { title: "Median", n: 1, cell: (o) => dur(o.duration_ms.p50) },
+      { title: "95th", n: 1, cell: (o) => dur(o.duration_ms.p95) },
+      { title: "99th", n: 1, cell: (o) => dur(o.duration_ms.p99) },
+      { title: "Slowest", n: 1, cell: (o) => dur(o.duration_ms.max) },
+    ], ops.items));
+    root.append(h("h3", null, "Spans that took far longer than usual"));
+    root.append(h("p", { class: "muted" }, "At least three times the median of the same operation."));
+    root.append(table([
+      { title: "Started", cell: (s) => clock(s.start) },
+      { title: "Service", cell: (s) => s.service },
+      { title: "Operation", cell: (s) => s.name },
+      { title: "Took", n: 1, cell: (s) => dur(s.duration_ms) },
+      { title: "Usually", n: 1, cell: (s) => dur(s.typical_ms) },
+      { title: "Times slower", n: 1, cell: (s) => s.ratio + "x" },
+    ], slow.items, (s) => { location.hash = "#/trace/" + s.trace_id; }));
+  },
+
+  async metrics(root) {
+    const r = await call("/api/metrics/values" + scope());
+    root.append(h("h2", null, "Metrics"));
+    root.append(h("p", { class: "muted" }, "The latest value of every series."));
+    root.append(table([
+      { title: "Service", cell: (m) => [m.service, m.instance ? h("span", { class: "muted" }, " " + m.instance) : ""] },
+      { title: "Metric", cls: "data", cell: (m) => [m.name, " ", h("span", { class: "muted" }, pairs(m.attributes))] },
+      { title: "Kind", cell: (m) => m.kind },
+      { title: "Value", n: 1, cell: (m) => m.value != null ? num(m.value)
+        : "count " + num(m.count) + ", " + Object.entries(m.quantiles || {}).map(([q, v]) => "p" + +(q * 100).toFixed(4) + " " + (v == null ? "-" : (+v).toFixed(1))).join(", ") },
+      { title: "Unit", cell: (m) => m.unit || "" },
+      { title: "Per second", n: 1, cell: (m) => m.per_second == null ? "" : m.per_second.toFixed(3) },
+    ], r.items));
+  },
+
+  async exceptions(root) {
+    const r = await call("/api/exceptions" + scope({ limit: 100 }));
+    root.append(h("h2", null, "Exceptions"));
+    if (!r.items.length) { root.append(h("div", { class: "sheet" }, h("div", { class: "empty" }, "No exceptions recorded in this range."))); return; }
+    root.append(h("div", { class: "sheet" }, r.items.map((e) => h("div", { class: "exc" },
+      h("div", null, h("b", { class: "err" }, num(e.count) + " x " + (e.type || "exception")), " in " + e.service),
+      h("div", { class: "data" }, e.example.message || e.pattern),
+      h("div", { class: "muted" }, "Last at " + clock(e.last), e.example.span ? ", in " + e.example.span : "", e.example.trace_id ? ", trace " : "", traceLink(e.example.trace_id)),
+      e.example.stacktrace ? h("pre", null, e.example.stacktrace) : null))));
+  },
+
+  async changes(root) {
+    const KEY = "otelmini.mark";
+    const mark = localStorage.getItem(KEY);
+    root.append(h("h2", null, "Changes"));
+    root.append(h("p", { class: "muted" }, "Mark a point before a change, run it, then come back to see what is new since."));
+    const setMark = async () => { const s = await call("/api/stats"); localStorage.setItem(KEY, String(s.last_seq || 0)); route(); };
+    root.append(h("div", { class: "bar" }, h("button", { class: "primary", onclick: setMark }, mark == null ? "Mark this point" : "Mark again from now"),
+      mark == null ? "" : h("span", { class: "muted" }, "Marked at record " + num(mark))));
+    if (mark == null) return;
+    // The mark is the range here, so the time filter does not apply.
+    const d = await call("/api/diff?" + new URLSearchParams({ after_seq: mark, ...($("service").value ? { service: $("service").value } : {}) }));
+    const c = d.records;
+    root.append(h("div", { class: "facts" },
+      h("div", null, h("span", null, "New logs"), num(c.logs), c.error_logs ? h("span", { class: "err" }, " (" + num(c.error_logs) + " errors)") : ""),
+      h("div", null, h("span", null, "New spans"), num(c.spans), c.error_spans ? h("span", { class: "err" }, " (" + num(c.error_spans) + " failed)") : ""),
+      h("div", null, h("span", null, "New metric points"), num(c.metric_points))));
+    const names = (v) => (v.items || []).join(", ") + (v.total > (v.items || []).length ? " and " + (v.total - v.items.length) + " more" : "");
+    if (d.new_services.total) root.append(h("p", null, "Services seen for the first time: " + names(d.new_services) + "."));
+    if (d.quiet_services.total) root.append(h("p", { class: "warn" }, "Services that sent before and have not since: " + names(d.quiet_services) + "."));
+    root.append(h("h3", null, "Log messages not seen before"));
+    root.append(table([
+      { title: "Count", n: 1, cell: (p) => num(p.count) },
+      { title: "Severity", cell: (p) => h("span", { class: "tag " + sevClass(0, p.severity) }, p.severity || "-") },
+      { title: "Message", cls: "data", cell: (p) => p.pattern },
+      { title: "Services", cell: (p) => (p.services || []).join(", ") },
+    ], d.new_log_patterns.items));
+    root.append(h("h3", null, "Operations that started failing"));
+    root.append(table([
+      { title: "Service", cell: (f) => f.service },
+      { title: "Operation", cell: (f) => [f.name, " ", h("span", { class: "muted" }, f.kind)] },
+      { title: "Failures", n: 1, cell: (f) => num(f.errors) },
+    ], d.new_failing_operations.items, (f) => { location.hash = "#/trace/" + f.trace_id; }));
+    root.append(h("h3", null, "Metrics that are new"));
+    root.append(table([{ title: "Service", cell: (m) => m.service }, { title: "Metric", cls: "data", cell: (m) => m.name }], d.new_metrics.items));
+  },
+
+  async faults(root) {
+    const now = await call("/api/fault");
+    root.append(h("h2", null, "Faults"));
+    root.append(h("p", { class: "muted" }, "Make the two OTLP ports misbehave, to see how a sender copes. This page and the query API are never affected."));
+    root.append(h("div", { class: "sheet" }, h("pre", null, now.mode === "none" ? "No fault is set. Senders get normal answers." : "Current fault\n" + JSON.stringify(now, null, 2))));
+    const f = {};
+    const field = (name, label, control) => { f[name] = control; return h("label", null, label, control); };
+    const opts = (list, picked) => list.map(([v, t]) => h("option", { value: v, selected: v === picked }, t));
+    const form = h("form", { class: "fault sheet", onsubmit: async (e) => {
+      e.preventDefault();
+      const mode = f.mode.value, spec = { mode };
+      const int = (k) => { if (f[k].value !== "") spec[k] = Number(f[k].value); };
+      if (mode === "status") { int("status"); int("retry_after_s"); }
+      if (mode === "slow") int("delay_ms");
+      if (mode === "redirect") spec.location = f.location.value;
+      if (mode !== "refuse") {
+        int("times");
+        if (f.signal.value) spec.signal = f.signal.value;
+        if (f.service.value) spec.service = f.service.value;
+        if (f.per_signal.checked) spec.per_signal = true;
+      }
+      await act(() => call("/api/fault", { method: "PUT", body: JSON.stringify(spec) }));
+    } },
+      field("mode", "What senders get", h("select", null, opts([["status", "An error status"], ["slow", "A late answer"], ["hang", "No answer at all"],
+        ["close", "A connection cut mid-answer"], ["refuse", "A refused connection"], ["redirect", "A redirect"]], "status"))),
+      field("status", "Status (for an error status)", h("select", null, opts([["503", "503 unavailable"], ["429", "429 too many requests"], ["500", "500"], ["400", "400"]], "503"))),
+      field("retry_after_s", "Retry-After seconds (optional)", h("input", { type: "number", min: 0 })),
+      field("delay_ms", "Delay in ms (for a late answer)", h("input", { type: "number", min: 0, value: 2000 })),
+      field("location", "Location (for a redirect)", h("input", { type: "text", placeholder: "http://localhost:4318/v1/logs" })),
+      field("times", "For how many requests (blank: until cleared)", h("input", { type: "number", min: 1 })),
+      field("signal", "Only this signal", h("select", null, opts([["", "All signals"], ["logs", "Logs"], ["metrics", "Metrics"], ["traces", "Traces"]], ""))),
+      field("service", "Only this service", h("input", { type: "text", placeholder: "any service" })),
+      h("label", null, "Count per signal", h("span", null, (f.per_signal = h("input", { type: "checkbox" })), " each signal gets its own count")),
+      h("div", { class: "bar", style: "grid-column:1/-1;margin:0" }, h("button", { class: "primary", type: "submit" }, "Set fault"),
+        h("button", { type: "button", onclick: () => act(() => call("/api/fault", { method: "DELETE" })) }, "Clear fault")));
+    root.append(h("h3", null, "Set a fault"), form);
+    root.append(h("h3", null, "Stored data"));
+    root.append(h("div", { class: "bar" }, h("button", { class: "danger", onclick: () => {
+      if (confirm("Delete every stored log, span and metric point, reset the counters and clear the fault?")) act(() => call("/api/reset", { method: "POST" }));
+    } }, "Delete all stored data")));
+  },
+};
+
+async function act(doIt) {
+  try { await doIt(); await route(); } catch (e) { problem(e); }
+}
+function problem(e) {
+  $("problem").hidden = !e;
+  $("problem").textContent = e ? "That did not work: " + e.message : "";
+}
+let turn = 0;
+async function route() {
+  const [, name = "overview", rest = ""] = location.hash.match(/^#\/([a-z]+)\/?([^?]*)/) || [];
+  const q = new URLSearchParams(location.hash.split("?")[1] || "");
+  const view = views[name] || views.overview;
+  const mine = ++turn;
+  const root = h("div", null);
+  for (const a of $("nav").children) {
+    const on = a.dataset.view === (name === "trace" ? "traces" : views[name] ? name : "overview");
+    if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
+  try {
+    await view(root, q, decodeURIComponent(rest));
+    problem(null);
+  } catch (e) { problem(e); }
+  // A slower earlier load must not overwrite a later one.
+  if (mine === turn) $("view").replaceChildren(root);
+  status();
+}
+async function status() {
+  try {
+    const [ready, fault, services] = await Promise.all([
+      fetch("/readyz").then((r) => r.ok), call("/api/fault"), call("/api/services")]);
+    $("dot").className = "dot" + (ready ? "" : " bad");
+    $("ready").textContent = ready ? "Accepting telemetry" : "A port is not accepting";
+    $("fault").textContent = fault.mode === "none" ? "" : "Fault set: " + fault.mode;
+    $("fault").className = fault.mode === "none" ? "" : "tag warn";
+    const sel = $("service"), had = sel.value;
+    const names = (services.items || services.services || services || []).map((s) => s.service || s.name || s).filter((s) => typeof s === "string");
+    sel.replaceChildren(h("option", { value: "" }, "All services"), ...names.map((n) => h("option", { value: n, selected: n === had }, n)));
+  } catch (e) {
+    $("dot").className = "dot bad";
+    $("ready").textContent = "Cannot reach otelmini";
+  }
+}
+$("nav").append(...VIEWS.map(([v, t]) => h("a", { href: "#/" + v, "data-view": v }, t)));
+addEventListener("hashchange", route);
+for (const id of ["service", "since"]) $(id).addEventListener("change", route);
+$("reload").addEventListener("click", route);
+setInterval(() => { if ($("live").checked && !document.hidden) route(); }, 5000);
+route();
+</script>
+</body>
+</html>

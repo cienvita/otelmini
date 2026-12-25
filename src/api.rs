@@ -498,8 +498,30 @@ async fn series(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     Json(json!({ "total": items.len(), "items": items })).into_response()
 }
 
+/// The page for people: one file, compiled in, that reads this API.
+async fn ui() -> Response {
+    use axum::http::header;
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            // The page shows telemetry, which is untrusted text: allow
+            // only what is in the file itself and requests back here.
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+                 connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("ui.html"),
+    )
+        .into_response()
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/", get(ui))
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .route("/api/stats", get(stats))

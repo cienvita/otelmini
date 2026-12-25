@@ -66,6 +66,18 @@ The files are appended to across restarts and are emptied by
 again. The files and the ring buffers are bounded separately, so a file
 can hold records the API has already dropped, and the reverse.
 
+## Page
+
+`GET /` on the admin port serves a page for people. It is a client of
+the query API and the test hooks below and has no data of its own, so
+anything it shows can be fetched the same way. The service and time
+selectors at the top apply to every view; "Changes" keeps its mark in
+the browser's local storage.
+
+Like the rest of the admin port it has no authentication, and its fault
+and delete controls act on the collector at once. Keep the port on
+loopback, which is the default.
+
 ## Query API
 
 All on port 4319, all `GET`, all JSON. A parameter an endpoint does not

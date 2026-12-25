@@ -2536,6 +2536,47 @@ async fn a_service_fault_leaves_other_requests_as_they_were() {
 }
 
 #[tokio::test]
+async fn the_page_is_served_on_the_admin_port_only() {
+    let r = start().await;
+    let page = client()
+        .get(format!("http://{}/", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
+    // Telemetry is untrusted text: the page may load nothing from
+    // elsewhere and talk only to this port.
+    let policy = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(policy.contains("default-src 'none'"), "{policy}");
+    assert!(policy.contains("connect-src 'self'"), "{policy}");
+    let body = page.text().await.unwrap();
+    assert!(body.starts_with("<!doctype html>"));
+    // It reads the API by these paths; a renamed route must fail here.
+    for path in [
+        "/api/overview",
+        "/api/logs/patterns",
+        "/api/traces/",
+        "/api/spans/slow",
+        "/api/metrics/values",
+        "/api/exceptions",
+        "/api/diff",
+        "/api/fault",
+        "/api/reset",
+    ] {
+        assert!(body.contains(path), "the page no longer calls {path}");
+    }
+    assert!(!body.contains("innerHTML"), "data must go in as text");
+
+    let otlp = client()
+        .get(format!("http://{}/", r.http))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(otlp.status(), 404);
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

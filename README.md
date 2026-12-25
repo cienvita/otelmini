@@ -41,6 +41,13 @@ With Docker, where the image binds `0.0.0.0`:
 Add `--jsonl-dir <dir>` to also get `logs.jsonl`, `spans.jsonl`,
 `metrics.jsonl` and `rejected.jsonl`, one record per line, for grep and jq.
 
+## Look
+
+Open `http://localhost:4319/` for a page over the same data: an
+overview per service, logs, traces as a waterfall, operations, metric
+values, exceptions, what changed since a mark, and the fault controls.
+It is one file inside the binary and loads nothing from elsewhere.
+
 ## Query
 
     curl 'localhost:4319/api/overview?since=5m'

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Added
+
+* A page for people at `/` on the admin port: overview, logs, traces
+  with a waterfall, operations, metrics, exceptions, changes since a
+  mark, and fault controls.
+
 Fixed
 
 * `/api/expect` compares a large integer value exactly against a bound
