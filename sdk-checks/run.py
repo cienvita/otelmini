@@ -3,8 +3,10 @@
 
 Builds otelmini and the three senders, starts otelmini on spare ports, runs
 every sender over gRPC and over HTTP, and checks the result through the
-query API. Exits non-zero if any check fails. A language whose toolchain is
-not installed is reported as skipped.
+query API. It then refuses the first requests of each sender with a 503
+and checks whether the exporter sends them again. Exits non-zero if any
+check fails. A language whose toolchain is not installed is reported as
+skipped.
 
     python sdk-checks/run.py [--only dotnet,go,rust]
 """
@@ -30,9 +32,22 @@ GRPC, HTTP, API = 14317, 14318, 14319
 # has no compression option.
 SDKS = {"dotnet": False, "go": True, "rust": True}
 
+# Runs of the retry check: label, sdk, extra environment, and whether the
+# exporter is expected to send a refused request again. The .NET exporter
+# only retries when the variable below is set.
+DOTNET_RETRY = {"OTEL_DOTNET_EXPERIMENTAL_OTLP_RETRY": "in_memory"}
+RETRY_RUNS = [
+    ("dotnet", "dotnet", {}, False),
+    ("dotnet, retry enabled", "dotnet", DOTNET_RETRY, True),
+    ("go", "go", {}, True),
+    ("rust", "rust", {}, True),
+]
 
-def run(cmd, cwd):
-    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+def run(cmd, cwd, env=None):
+    proc = subprocess.run(
+        cmd, cwd=cwd, capture_output=True, text=True, env=dict(os.environ, **(env or {}))
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             "%s failed (%d):\n%s%s" % (" ".join(cmd), proc.returncode, proc.stdout, proc.stderr)
@@ -68,6 +83,34 @@ def wait(signal, service, count):
         if e.code != 408:
             raise
         # The checks below say what is missing.
+
+
+def call(method, path, body=None):
+    req = urllib.request.Request(
+        "http://127.0.0.1:%d%s" % (API, path),
+        data=None if body is None else json.dumps(body).encode(),
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.load(resp)
+
+
+def retry_run(cmd, sdk, transport, port, env):
+    """Runs one sender with the first request of each signal answered 503.
+
+    Returns, per signal, whether everything still arrived, which it only
+    does if the exporter sent the refused request again.
+    """
+    service = "%s-%s" % (sdk, transport)
+    call("POST", "/api/reset")
+    call("PUT", "/api/fault", {
+        "mode": "status", "status": 503, "retry_after_s": 1, "times": 1, "per_signal": True,
+    })
+    run(cmd + [transport, "127.0.0.1:%d" % port], HERE, env)
+    used = 3 - sum(call("GET", "/api/fault")["remaining"].values())
+    fails = check(service)
+    call("DELETE", "/api/fault")
+    return {signal: not fails[signal] for signal in fails}, used
 
 
 def compressed():
@@ -168,7 +211,8 @@ def main():
 
     run(["cargo", "build", "--quiet"], ROOT)
     out = tempfile.mkdtemp(prefix="otelmini-sdk-checks-")
-    rows, failed = [], False
+    rows, retry_rows, failed = [], [], False
+    commands = {}
     collector = subprocess.Popen(
         [
             os.path.join(ROOT, "target", "debug", "otelmini" + EXE),
@@ -196,6 +240,7 @@ def main():
                 rows.append((sdk, "-", "-", "-", "-", "-", "%s: %s not found" % (word, tool)))
                 continue
             cmd = build(sdk, out)
+            commands[sdk] = cmd
             for transport, port in (("grpc", GRPC), ("http", HTTP)):
                 service = "%s-%s" % (sdk, transport)
                 before = compressed()
@@ -222,6 +267,21 @@ def main():
         )
         if refused:
             failed = True
+
+        # Last, because it resets the collector between runs.
+        for label, sdk, env, expected in RETRY_RUNS:
+            if sdk not in commands:
+                continue
+            for transport, port in (("grpc", GRPC), ("http", HTTP)):
+                arrived, used = retry_run(commands[sdk], sdk, transport, port, env)
+                word = lambda signal: "yes" if arrived[signal] else "no"
+                # A refusal that never reached the sender proves nothing.
+                ok = used == 3 and all(v == expected for v in arrived.values())
+                failed = failed or not ok
+                retry_rows.append((
+                    label, transport, word("logs"), word("traces"), word("metrics"),
+                    "as expected" if ok else "FAIL, expected %s" % ("yes" if expected else "no"),
+                ))
     finally:
         collector.terminate()
         collector.wait(timeout=10)
@@ -234,6 +294,15 @@ def main():
         print("| " + " | ".join(row) + " |")
     print()
     print("requests or records rejected by otelmini: %d" % refused)
+    if retry_rows:
+        print()
+        print("Resent after a 503 with Retry-After (first request of each signal refused):")
+        print()
+        header = ("sdk", "transport", "logs", "traces", "metrics", "result")
+        print("| " + " | ".join(header) + " |")
+        print("|" + " --- |" * len(header))
+        for row in retry_rows:
+            print("| " + " | ".join(row) + " |")
     return 1 if failed else 0
 
 

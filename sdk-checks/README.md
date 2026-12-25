@@ -47,13 +47,18 @@ option, so it sends uncompressed.
 * Compression: `compressed_requests` in `/api/stats` rises for Go and
   Rust and does not for .NET.
 * otelmini rejected no request and no record.
+* Retry: each sender runs once more with the first request of every
+  signal answered 503 and `Retry-After: 1`. Everything still arriving
+  means the exporter sent the refused requests again.
 
 Not covered: summary points, which current SDKs do not produce, delta
-temporality, OTLP/HTTP with JSON, and the fault modes.
+temporality, OTLP/HTTP with JSON, and the fault modes other than
+`status`.
 
 ## Results
 
-Run on 2026-12-24, Windows 11, against otelmini 0.1.0.
+Run on 2026-12-25, Windows 11, against otelmini 0.1.1 plus the fault
+options the retry check needs.
 
 | SDK | Version | Toolchain |
 | --- | --- | --- |
@@ -72,6 +77,29 @@ Run on 2026-12-24, Windows 11, against otelmini 0.1.0.
 
 No request and no record was rejected, and otelmini needed no change to
 pass.
+
+Resent after a 503 with `Retry-After`:
+
+| sdk | transport | logs | traces | metrics |
+| --- | --- | --- | --- | --- |
+| dotnet | grpc | no | no | no |
+| dotnet | http | no | no | no |
+| dotnet, retry enabled | grpc | yes | yes | yes |
+| dotnet, retry enabled | http | yes | yes | yes |
+| go | grpc | yes | yes | yes |
+| go | http | yes | yes | yes |
+| rust | grpc | yes | yes | yes |
+| rust | http | yes | yes | yes |
+
+The .NET exporter drops a refused batch unless
+`OTEL_DOTNET_EXPERIMENTAL_OTLP_RETRY=in_memory` is set, which is the
+"retry enabled" row. The script fails if any of these rows changes, so
+an SDK update that alters retry behaviour shows up.
+
+Go over gRPC waits about five seconds before its first retry whatever
+`Retry-After` says, and gives up after its ten second export timeout. A
+request refused twice in a row is therefore lost, which is why the check
+refuses one request per signal and not a fixed number overall.
 
 Things the runs showed that are worth knowing when querying:
 
