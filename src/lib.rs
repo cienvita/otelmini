@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use store::Store;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone)]
@@ -82,7 +83,31 @@ pub struct Running {
     pub http: SocketAddr,
     pub api: SocketAddr,
     pub app: Arc<App>,
+    stop: watch::Sender<bool>,
+    /// The two OTLP listeners first, then the admin listener.
     tasks: Vec<JoinHandle<()>>,
+}
+
+impl Running {
+    /// Stops accepting OTLP connections and waits up to `grace` for the
+    /// requests in flight to be answered, then stops everything. Returns
+    /// whether they all finished in time.
+    pub async fn shutdown(mut self, grace: Duration) -> bool {
+        self.stop.send_replace(true);
+        let mut tasks = std::mem::take(&mut self.tasks);
+        let admin = tasks.pop();
+        let drained = tokio::time::timeout(grace, async {
+            for t in &mut tasks {
+                let _ = t.await;
+            }
+        })
+        .await
+        .is_ok();
+        for t in tasks.iter().chain(&admin) {
+            t.abort();
+        }
+        drained
+    }
 }
 
 impl Drop for Running {
@@ -131,9 +156,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
 
     let (grpc_addr, http_addr, api_addr) =
         (grpc.local_addr()?, http.local_addr()?, api.local_addr()?);
+    let (stop, stopped) = watch::channel(false);
     let tasks = vec![
-        tokio::spawn(serve::serve(grpc, grpc_router, app.faults.clone())),
-        tokio::spawn(serve::serve(http, http_router, app.faults.clone())),
+        tokio::spawn(serve::serve(
+            grpc,
+            grpc_router,
+            app.faults.clone(),
+            stopped.clone(),
+        )),
+        tokio::spawn(serve::serve(http, http_router, app.faults.clone(), stopped)),
         tokio::spawn(async move {
             if let Err(e) = axum::serve(api, api_router).await {
                 tracing::error!(error = %e, "admin listener stopped");
@@ -145,6 +176,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         http: http_addr,
         api: api_addr,
         app,
+        stop,
         tasks,
     })
 }

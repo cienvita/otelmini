@@ -85,7 +85,29 @@ async fn main() -> anyhow::Result<()> {
         api = %running.api,
         "listening"
     );
-    tokio::signal::ctrl_c().await?;
+    stop_signal().await?;
     tracing::info!("shutting down");
+    if !running.shutdown(SHUTDOWN_GRACE).await {
+        tracing::warn!("some requests were still in flight");
+    }
     Ok(())
+}
+
+/// How long requests in flight get to finish after a stop signal.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Ctrl-C anywhere, and SIGTERM where it exists, which is what
+/// `docker stop` and service managers send.
+async fn stop_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }

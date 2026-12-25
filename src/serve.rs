@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tower::ServiceExt;
 
@@ -27,7 +28,18 @@ impl Peer {
     }
 }
 
-async fn connection(stream: TcpStream, peer: SocketAddr, router: Router) {
+/// Resolves when the collector is shutting down. The guard `wait_for`
+/// returns is dropped here, which keeps the callers `Send`.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+async fn connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    router: Router,
+    mut stop: watch::Receiver<bool>,
+) {
     if let Err(e) = stream.set_nodelay(true) {
         tracing::debug!(%peer, error = %e, "set_nodelay failed");
     }
@@ -37,9 +49,17 @@ async fn connection(stream: TcpStream, peer: SocketAddr, router: Router) {
     });
     // Accepts HTTP/1.1 and prior-knowledge HTTP/2, which is what plain
     // text gRPC uses.
-    let result = auto::Builder::new(TokioExecutor::new())
-        .serve_connection(TokioIo::new(stream), service)
-        .await;
+    let builder = auto::Builder::new(TokioExecutor::new());
+    let conn = builder.serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(conn);
+    let result = tokio::select! {
+        r = conn.as_mut() => r,
+        _ = stopped(&mut stop) => {
+            // Finish the requests in flight, take no new ones.
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+    };
     if let Err(e) = result {
         tracing::debug!(%peer, error = %e, "connection ended with an error");
     }
@@ -64,8 +84,15 @@ async fn rebind(addr: SocketAddr) -> TcpListener {
     }
 }
 
-pub async fn serve(listener: TcpListener, router: Router, faults: Arc<Faults>) {
-    if let Err(e) = run(listener, router, faults).await {
+/// Serves until `stop` turns true, then closes the socket and returns
+/// once the open connections have finished their requests.
+pub async fn serve(
+    listener: TcpListener,
+    router: Router,
+    faults: Arc<Faults>,
+    stop: watch::Receiver<bool>,
+) {
+    if let Err(e) = run(listener, router, faults, stop).await {
         tracing::error!(error = %e, "listener stopped");
     }
 }
@@ -74,6 +101,7 @@ async fn run(
     mut listener: TcpListener,
     router: Router,
     faults: Arc<Faults>,
+    mut stop: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     let mut changed = faults.subscribe();
@@ -83,14 +111,24 @@ async fn run(
             drop(listener);
             conns.shutdown().await;
             while faults.refusing() {
-                if changed.changed().await.is_err() {
-                    return Ok(());
+                tokio::select! {
+                    r = changed.changed() => {
+                        if r.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    _ = stopped(&mut stop) => return Ok(()),
                 }
             }
             listener = rebind(addr).await;
             continue;
         }
         tokio::select! {
+            _ = stopped(&mut stop) => {
+                drop(listener);
+                while conns.join_next().await.is_some() {}
+                return Ok(());
+            }
             r = changed.changed() => {
                 if r.is_err() {
                     return Ok(());
@@ -99,7 +137,7 @@ async fn run(
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
-                    conns.spawn(connection(stream, peer, router.clone()));
+                    conns.spawn(connection(stream, peer, router.clone(), stop.clone()));
                 }
                 Err(e) => {
                     tracing::warn!(%addr, error = %e, "accept failed");

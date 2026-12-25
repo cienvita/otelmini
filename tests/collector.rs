@@ -1410,6 +1410,51 @@ async fn fault_times_can_count_for_each_signal() {
 }
 
 #[tokio::test]
+async fn shutdown_answers_requests_in_flight() {
+    let r = start().await;
+    set_fault(&r, json!({ "mode": "slow", "delay_ms": 400 })).await;
+    let (http, api_addr) = (r.http, r.api);
+    let in_flight = tokio::spawn(async move {
+        client()
+            .post(format!("http://{http}/v1/logs"))
+            .header("content-type", PROTOBUF)
+            .body(sample_logs().encode_to_vec())
+            .send()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(r.shutdown(Duration::from_secs(5)).await, "drained in time");
+    let resp = in_flight.await.unwrap().expect("the request was answered");
+    assert_eq!(resp.status(), 200);
+
+    let after = client()
+        .get(format!("http://{api_addr}/healthz"))
+        .send()
+        .await;
+    assert!(after.is_err(), "the admin port is closed too");
+}
+
+#[tokio::test]
+async fn shutdown_gives_up_on_a_request_that_never_ends() {
+    let r = start().await;
+    set_fault(&r, json!({ "mode": "hang" })).await;
+    let http = r.http;
+    let hung = tokio::spawn(async move {
+        client()
+            .post(format!("http://{http}/v1/logs"))
+            .header("content-type", PROTOBUF)
+            .body(sample_logs().encode_to_vec())
+            .send()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    assert!(!r.shutdown(Duration::from_millis(300)).await);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(hung.await.unwrap().is_err());
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

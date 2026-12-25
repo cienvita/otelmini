@@ -39,6 +39,12 @@ One ring buffer per signal. `--max-records` (default 100000) bounds each
 buffer and the oldest record is dropped first. `--max-age` additionally
 drops records by age. Nothing is written to disk.
 
+## Shutdown
+
+On Ctrl-C or SIGTERM the OTLP ports stop accepting connections, requests
+already in flight get up to five seconds to be answered, and the process
+exits. Stored records are not kept.
+
 ## JSON Lines files
 
 `--jsonl-dir <dir>` also writes everything received to files, one JSON
