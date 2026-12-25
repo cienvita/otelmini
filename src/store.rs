@@ -279,43 +279,50 @@ impl Store {
         }
     }
 
+    // The readers below copy the record pointers under the lock and
+    // filter after releasing it, so a slow filter such as a regular
+    // expression over every log body does not hold up ingest.
+
+    fn all_logs(&self) -> Vec<Arc<LogEntry>> {
+        self.lock().logs.iter().cloned().collect()
+    }
+
+    fn all_points(&self) -> Vec<Arc<MetricPoint>> {
+        self.lock().points.iter().cloned().collect()
+    }
+
+    fn all_spans(&self) -> Vec<Arc<SpanEntry>> {
+        self.lock().spans.iter().cloned().collect()
+    }
+
     pub fn logs(&self, keep: impl Fn(&LogEntry) -> bool) -> Vec<Arc<LogEntry>> {
-        self.lock()
-            .logs
-            .iter()
-            .filter(|r| keep(r))
-            .cloned()
-            .collect()
+        let mut all = self.all_logs();
+        all.retain(|r| keep(r));
+        all
     }
 
     pub fn points(&self, keep: impl Fn(&MetricPoint) -> bool) -> Vec<Arc<MetricPoint>> {
-        self.lock()
-            .points
-            .iter()
-            .filter(|r| keep(r))
-            .cloned()
-            .collect()
+        let mut all = self.all_points();
+        all.retain(|r| keep(r));
+        all
     }
 
     pub fn spans(&self, keep: impl Fn(&SpanEntry) -> bool) -> Vec<Arc<SpanEntry>> {
-        self.lock()
-            .spans
-            .iter()
-            .filter(|r| keep(r))
-            .cloned()
-            .collect()
+        let mut all = self.all_spans();
+        all.retain(|r| keep(r));
+        all
     }
 
     pub fn count_logs(&self, keep: impl Fn(&LogEntry) -> bool) -> usize {
-        self.lock().logs.iter().filter(|r| keep(r)).count()
+        self.all_logs().iter().filter(|r| keep(r)).count()
     }
 
     pub fn count_points(&self, keep: impl Fn(&MetricPoint) -> bool) -> usize {
-        self.lock().points.iter().filter(|r| keep(r)).count()
+        self.all_points().iter().filter(|r| keep(r)).count()
     }
 
     pub fn count_spans(&self, keep: impl Fn(&SpanEntry) -> bool) -> usize {
-        self.lock().spans.iter().filter(|r| keep(r)).count()
+        self.all_spans().iter().filter(|r| keep(r)).count()
     }
 
     /// Drops stored records, counters and last-seen times, and empties the
