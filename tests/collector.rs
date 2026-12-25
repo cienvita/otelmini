@@ -760,20 +760,35 @@ async fn refuse_fault_closes_the_listener_until_cleared() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(refused, "connects should fail while refusing");
-    // The admin listener is not affected.
+    // The admin listener is not affected, and says the ports are closed.
     assert_eq!(api(&r, "/api/fault").await["mode"], "refuse");
+    let ready = || async {
+        client()
+            .get(format!("http://{}/readyz", r.api))
+            .send()
+            .await
+            .unwrap()
+    };
+    let not_ready = ready().await;
+    assert_eq!(not_ready.status(), 503);
+    let body: Value = serde_json::from_slice(&not_ready.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["http"], false);
 
     clear_fault(&r).await;
-    let mut accepted = false;
-    for _ in 0..50 {
-        if let Ok(resp) = try_post().await {
-            assert_eq!(resp.status(), 200);
-            accepted = true;
+    // Readiness is what a caller waits on for the port to be back.
+    let mut back = false;
+    for _ in 0..100 {
+        if ready().await.status() == 200 {
+            back = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(accepted, "the listener should come back on the same port");
+    assert!(back, "readyz should turn ok again");
+    let resp = try_post()
+        .await
+        .expect("the listener is back on the same port");
+    assert_eq!(resp.status(), 200);
 }
 
 #[tokio::test]

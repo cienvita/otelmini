@@ -9,6 +9,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 pub type Pairs = Query<Vec<(String, String)>>;
 
@@ -88,6 +89,19 @@ pub const DEFAULT_QUANTILES: &[f64] = &[0.5, 0.95, 0.99];
 
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
+}
+
+/// 200 while both OTLP ports accept connections. They do not during a
+/// `refuse` fault, while a port is being bound again after one, and
+/// during shutdown.
+async fn ready(State(app): State<Arc<App>>) -> Response {
+    let grpc = app.grpc_ready.load(Ordering::Relaxed);
+    let http = app.http_ready.load(Ordering::Relaxed);
+    if grpc && http {
+        return Json(json!({ "status": "ok" })).into_response();
+    }
+    let body = json!({ "status": "not ready", "grpc": grpc, "http": http });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }
 
 async fn stats(State(app): State<Arc<App>>) -> Json<Value> {
@@ -222,7 +236,7 @@ async fn series(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/healthz", get(health))
-        .route("/readyz", get(health))
+        .route("/readyz", get(ready))
         .route("/api/stats", get(stats))
         .route("/api/overview", get(overview))
         .route("/api/services", get(services))

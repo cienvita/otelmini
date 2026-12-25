@@ -10,6 +10,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -91,8 +92,11 @@ pub async fn serve(
     router: Router,
     faults: Arc<Faults>,
     stop: watch::Receiver<bool>,
+    ready: Arc<AtomicBool>,
 ) {
-    if let Err(e) = run(listener, router, faults, stop).await {
+    let result = run(listener, router, faults, stop, &ready).await;
+    ready.store(false, Ordering::Relaxed);
+    if let Err(e) = result {
         tracing::error!(error = %e, "listener stopped");
     }
 }
@@ -102,11 +106,13 @@ async fn run(
     router: Router,
     faults: Arc<Faults>,
     mut stop: watch::Receiver<bool>,
+    ready: &AtomicBool,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     let mut changed = faults.subscribe();
     let mut conns = JoinSet::new();
     loop {
+        ready.store(!faults.refusing(), Ordering::Relaxed);
         if faults.refusing() {
             drop(listener);
             conns.shutdown().await;

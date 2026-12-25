@@ -21,6 +21,7 @@ use fault::{FaultLayer, Faults};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use store::Store;
 use tokio::net::TcpListener;
@@ -75,6 +76,9 @@ pub struct App {
     pub store: Store,
     pub faults: Arc<Faults>,
     pub limits: Limits,
+    /// Whether the OTLP/gRPC and OTLP/HTTP ports are accepting.
+    pub grpc_ready: Arc<AtomicBool>,
+    pub http_ready: Arc<AtomicBool>,
 }
 
 /// The running listeners. Dropping it stops them.
@@ -140,6 +144,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         store: Store::new(cfg.max_records, cfg.max_age, jsonl),
         faults: Arc::new(Faults::new()),
         limits: cfg.limits,
+        // Both ports are bound by now, so a connect already succeeds.
+        grpc_ready: Arc::new(AtomicBool::new(true)),
+        http_ready: Arc::new(AtomicBool::new(true)),
     });
     let faulty = |router: axum::Router, grpc: bool| {
         router.layer(axum::middleware::from_fn_with_state(
@@ -163,8 +170,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
             grpc_router,
             app.faults.clone(),
             stopped.clone(),
+            app.grpc_ready.clone(),
         )),
-        tokio::spawn(serve::serve(http, http_router, app.faults.clone(), stopped)),
+        tokio::spawn(serve::serve(
+            http,
+            http_router,
+            app.faults.clone(),
+            stopped,
+            app.http_ready.clone(),
+        )),
         tokio::spawn(async move {
             if let Err(e) = axum::serve(api, api_router).await {
                 tracing::error!(error = %e, "admin listener stopped");

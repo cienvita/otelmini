@@ -83,14 +83,15 @@ take is a 400, so a misspelled filter cannot match everything.
 | `/api/series` | Series of a metric: latest point and recent points |
 | `/api/services` | Last-seen time and record counts per `service.name` |
 | `/api/stats` | Counters per signal and per sender address, stored counts, fault mode |
-| `/healthz`, `/readyz` | 200 when up |
+| `/healthz` | 200 when the process is up |
+| `/readyz` | 200 when both OTLP ports accept connections, else 503 saying which does not |
 
 Filters, where they apply:
 
 | Parameter | Meaning |
 | --- | --- |
 | `service` | `service.name` equals |
-| `since`, `until` | RFC 3339 time in UTC (ending in `Z`), or a duration such as `5m` meaning that long ago |
+| `since`, `until` | RFC 3339 time, or a duration such as `5m` meaning that long ago |
 | `attr=key=value` | Record attribute equals. Repeatable, and takes the operators below |
 | `resource=key=value` | Resource attribute, the same way |
 | `limit` | Most recent N, or with `after_seq` the first N after it. Default 100 |
