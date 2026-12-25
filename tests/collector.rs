@@ -1793,6 +1793,124 @@ async fn graph_shows_which_service_calls_which() {
 }
 
 #[tokio::test]
+async fn diff_reports_what_is_new_since_a_cursor() {
+    let r = start().await;
+    let spans = |service: &str, id: u8, name: &str, error: bool| ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource(service),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![id; 16],
+                    span_id: vec![id; 8],
+                    name: name.to_owned(),
+                    status: Some(opentelemetry_proto::tonic::trace::v1::Status {
+                        code: if error { 2 } else { 0 },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    // Before: api logs two things and one operation already fails.
+    let before = vec![
+        log(9, "request 1 served", vec![]),
+        log(17, "cache miss for key 7", vec![]),
+    ];
+    post(&r, "/v1/logs", logs("api", before).encode_to_vec()).await;
+    post(
+        &r,
+        "/v1/logs",
+        logs("batch", vec![log(9, "tick", vec![])]).encode_to_vec(),
+    )
+    .await;
+    post(
+        &r,
+        "/v1/traces",
+        spans("api", 1, "GET /old", true).encode_to_vec(),
+    )
+    .await;
+    let cursor = api(&r, "/api/stats").await["last_seq"].as_u64().unwrap();
+
+    // Nothing has happened since.
+    let quiet = api(&r, &format!("/api/diff?after_seq={cursor}")).await;
+    assert_eq!(quiet["records"]["logs"], 0);
+    assert_eq!(quiet["new_log_patterns"]["total"], 0);
+    assert_eq!(quiet["quiet_services"], json!(["api", "batch"]));
+
+    // After: a known pattern again, a new error, a new failing
+    // operation, a new service and a new metric. batch says nothing.
+    let after = vec![
+        log(9, "request 2 served", vec![]),
+        log(17, "payment 31 declined", vec![]),
+        log(9, "warming up", vec![]),
+    ];
+    post(&r, "/v1/logs", logs("api", after).encode_to_vec()).await;
+    post(
+        &r,
+        "/v1/traces",
+        spans("api", 2, "GET /old", true).encode_to_vec(),
+    )
+    .await;
+    post(
+        &r,
+        "/v1/traces",
+        spans("api", 3, "POST /pay", true).encode_to_vec(),
+    )
+    .await;
+    post(
+        &r,
+        "/v1/traces",
+        spans("mailer", 4, "send", false).encode_to_vec(),
+    )
+    .await;
+    post(
+        &r,
+        "/v1/metrics",
+        metrics("api", all_five_kinds(1, 1_000)).encode_to_vec(),
+    )
+    .await;
+
+    let d = api(&r, &format!("/api/diff?after_seq={cursor}")).await;
+    assert_eq!(d["records"]["logs"], 3);
+    assert_eq!(d["records"]["error_logs"], 1);
+    assert_eq!(d["records"]["error_spans"], 2);
+    let patterns: Vec<&str> = d["new_log_patterns"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["pattern"].as_str().unwrap())
+        .collect();
+    // The error first; "request <n> served" was seen before.
+    assert_eq!(patterns, ["payment <n> declined", "warming up"]);
+    let failing = &d["new_failing_operations"];
+    assert_eq!(failing["total"], 1);
+    assert_eq!(failing["items"][0]["name"], "POST /pay");
+    assert_eq!(failing["items"][0]["trace_id"], "03".repeat(16));
+    assert_eq!(d["new_metrics"]["total"], 5);
+    assert_eq!(d["new_services"], json!(["mailer"]));
+    assert_eq!(d["quiet_services"], json!(["batch"]));
+    assert!(d["last_seq"].as_u64().unwrap() > cursor);
+
+    let scoped = api(
+        &r,
+        &format!("/api/diff?after_seq={cursor}&service=mailer&limit=1"),
+    )
+    .await;
+    assert_eq!(scoped["records"]["logs"], 0);
+    assert_eq!(scoped["new_services"], json!(["mailer"]));
+
+    let missing = client()
+        .get(format!("http://{}/api/diff", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 400);
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

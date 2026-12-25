@@ -607,6 +607,102 @@ pub fn mask(body: &str) -> String {
         .into_owned()
 }
 
+fn pattern_of(l: &LogEntry) -> String {
+    match attr_get(&l.attributes, "{OriginalFormat}") {
+        Some(template) => template.as_text(),
+        None => mask(&l.body.as_text()),
+    }
+}
+
+/// What the records after sequence number `after` show that the ones up
+/// to it did not: log patterns, failing operations, services and metric
+/// names seen for the first time, and services that have gone quiet.
+/// Each list is cut to `limit`.
+pub fn diff(
+    logs: &[Arc<LogEntry>],
+    spans: &[Arc<SpanEntry>],
+    points: &[Arc<MetricPoint>],
+    after: u64,
+    limit: usize,
+) -> Json {
+    fn split<T>(items: &[Arc<T>], seq: impl Fn(&T) -> u64, after: u64) -> (&[Arc<T>], &[Arc<T>]) {
+        // Records are stored in sequence order.
+        items.split_at(items.partition_point(|i| seq(i) <= after))
+    }
+    let (old_logs, new_logs) = split(logs, |l| l.seq, after);
+    let (old_spans, new_spans) = split(spans, |s| s.seq, after);
+    let (old_points, new_points) = split(points, |p| p.seq, after);
+
+    let known: std::collections::HashSet<String> = old_logs.iter().map(|l| pattern_of(l)).collect();
+    let mut patterns = log_patterns(new_logs);
+    patterns.retain(|p| p["pattern"].as_str().is_some_and(|s| !known.contains(s)));
+    // Errors before warnings before the rest, each most frequent first.
+    patterns.sort_by_key(|p| {
+        std::cmp::Reverse(severity_from_name(p["severity"].as_str().unwrap_or("")).unwrap_or(0))
+    });
+
+    let failed = |spans: &[Arc<SpanEntry>]| {
+        let mut m: BTreeMap<(String, String), (usize, String)> = BTreeMap::new();
+        for s in spans.iter().filter(|s| s.status == SpanStatus::Error) {
+            let e = m
+                .entry((s.resource.service.clone(), s.name.clone()))
+                .or_insert((0, s.trace_id.clone()));
+            e.0 += 1;
+            e.1.clone_from(&s.trace_id);
+        }
+        m
+    };
+    let failed_before = failed(old_spans);
+    let failing: Vec<Json> = failed(new_spans)
+        .into_iter()
+        .filter(|(key, _)| !failed_before.contains_key(key))
+        .map(|((service, name), (errors, trace_id))| {
+            json!({ "service": service, "name": name, "errors": errors, "trace_id": trace_id })
+        })
+        .collect();
+
+    let services = |l: &[Arc<LogEntry>], s: &[Arc<SpanEntry>], p: &[Arc<MetricPoint>]| {
+        let mut set: BTreeSet<String> = l.iter().map(|x| x.resource.service.clone()).collect();
+        set.extend(s.iter().map(|x| x.resource.service.clone()));
+        set.extend(p.iter().map(|x| x.resource.service.clone()));
+        set
+    };
+    let before = services(old_logs, old_spans, old_points);
+    let now = services(new_logs, new_spans, new_points);
+
+    let names = |p: &[Arc<MetricPoint>]| -> BTreeSet<(String, String)> {
+        p.iter()
+            .map(|x| (x.resource.service.clone(), x.name.clone()))
+            .collect()
+    };
+    let old_names = names(old_points);
+    let new_metrics: Vec<Json> = names(new_points)
+        .difference(&old_names)
+        .map(|(service, name)| json!({ "service": service, "name": name }))
+        .collect();
+
+    let cut = |mut v: Vec<Json>| {
+        let total = v.len();
+        v.truncate(limit);
+        json!({ "total": total, "items": v })
+    };
+    json!({
+        "after_seq": after,
+        "records": {
+            "logs": new_logs.len(),
+            "error_logs": new_logs.iter().filter(|l| l.effective_severity() >= 17).count(),
+            "spans": new_spans.len(),
+            "error_spans": new_spans.iter().filter(|s| s.status == SpanStatus::Error).count(),
+            "metric_points": new_points.len(),
+        },
+        "new_log_patterns": cut(patterns),
+        "new_failing_operations": cut(failing),
+        "new_metrics": cut(new_metrics),
+        "new_services": now.difference(&before).collect::<Vec<_>>(),
+        "quiet_services": before.difference(&now).collect::<Vec<_>>(),
+    })
+}
+
 /// Logs grouped by message pattern, most frequent first. The pattern is
 /// the message template when the sender attached one, as .NET does in
 /// `{OriginalFormat}`, and the masked body otherwise.
@@ -620,11 +716,7 @@ pub fn log_patterns(logs: &[Arc<LogEntry>]) -> Vec<Json> {
     }
     let mut groups: HashMap<String, Group> = HashMap::new();
     for l in logs {
-        let pattern = match attr_get(&l.attributes, "{OriginalFormat}") {
-            Some(template) => template.as_text(),
-            None => mask(&l.body.as_text()),
-        };
-        let g = groups.entry(pattern).or_insert(Group {
+        let g = groups.entry(pattern_of(l)).or_insert(Group {
             count: 0,
             severity: 0,
             services: BTreeSet::new(),

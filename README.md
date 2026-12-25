@@ -54,6 +54,7 @@ Add `--jsonl-dir <dir>` to also get `logs.jsonl`, `spans.jsonl`,
     curl 'localhost:4319/api/metrics/values?service=api&format=text'
     curl 'localhost:4319/api/series?name=http.server.duration&quantile=0.95'
     curl 'localhost:4319/api/stats'
+    curl 'localhost:4319/api/diff?after_seq=<last_seq from before a change>'
 
 ## Test hooks
 

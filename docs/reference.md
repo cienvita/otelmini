@@ -80,6 +80,7 @@ take is a 400, so a misspelled filter cannot match everything.
 | `/api/traces` | One summary per trace, newest first: root, services, span count, duration, status |
 | `/api/traces/{trace_id}` | The summary of one trace, its spans as a tree and as a flat list, and its logs |
 | `/api/operations` | Per service, span name and kind: count, errors, error rate and duration quantiles |
+| `/api/diff` | What is new since a sequence number |
 | `/api/graph` | Which service calls which, with call and error counts |
 | `/api/metrics` | Metric names per service, with kind, unit and series count |
 | `/api/metrics/values` | The latest value of every series, flat |
@@ -178,6 +179,15 @@ parents with siblings in start order, `spans`, the full records in
 start order, and `logs`, the log records that carry the trace id. A tree node has `offset_ms` from the start of the trace,
 `duration_ms`, and `self_ms`, the part of its duration no child covers.
 A span whose parent is not stored is a root marked `orphan`.
+
+`/api/diff?after_seq=N` compares the records stored after `N` with those
+up to it, for answering what a change did. Take `last_seq` from
+`/api/stats` or `/api/overview` before the change and pass it afterwards.
+It returns the `records` counted since, then what was not there before:
+`new_log_patterns` (errors first), `new_failing_operations` with a trace
+id each, `new_metrics`, `new_services`, and `quiet_services`, which sent
+before and have not since. It takes `service` and a `limit` per list
+(default 20), and returns `last_seq` for the next comparison.
 
 `/api/metrics/values` takes the metric filters and returns one entry per
 series with its latest `value`, or `count`, `sum` and `quantiles` for a

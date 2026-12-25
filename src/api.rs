@@ -219,6 +219,34 @@ async fn traces(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
 }
 
+/// What is new since a sequence number.
+async fn diff(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let p = match parse(pairs, &["after_seq", "service", "limit"]) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(after) = p.after_seq else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "after_seq is required: the last_seq of an earlier answer",
+        );
+    };
+    // The cursor splits the records here, so it must not filter them.
+    let p = Params {
+        after_seq: None,
+        ..p
+    };
+    let mut out = query::diff(
+        &app.store.logs(|l| p.log(l)),
+        &app.store.spans(|s| p.span(s)),
+        &app.store.points(|m| p.point(m)),
+        after,
+        p.limit.unwrap_or(20),
+    );
+    out["last_seq"] = app.store.stats()["last_seq"].clone();
+    Json(out).into_response()
+}
+
 /// Which service calls which, from the spans in the time range.
 async fn graph(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let p = match parse(pairs, &["since", "until"]) {
@@ -376,6 +404,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/traces/{trace_id}", get(trace))
         .route("/api/operations", get(operations))
         .route("/api/graph", get(graph))
+        .route("/api/diff", get(diff))
         .route("/api/metrics", get(metrics))
         .route("/api/metrics/values", get(metric_values))
         .route("/api/series", get(series))
