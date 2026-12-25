@@ -20,6 +20,7 @@ pub const LOG_PARAMS: &[&str] = &[
     "attr",
     "resource",
     "q",
+    "regex",
     "trace_id",
     "span_id",
     "after_seq",

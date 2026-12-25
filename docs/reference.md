@@ -85,18 +85,36 @@ Filters, where they apply:
 | --- | --- |
 | `service` | `service.name` equals |
 | `since`, `until` | RFC 3339 time in UTC (ending in `Z`), or a duration such as `5m` meaning that long ago |
-| `attr=key=value` | Record attribute equals. Repeatable |
-| `resource=key=value` | Resource attribute equals. Repeatable |
+| `attr=key=value` | Record attribute equals. Repeatable, and takes the operators below |
+| `resource=key=value` | Resource attribute, the same way |
 | `limit` | Most recent N, or with `after_seq` the first N after it. Default 100 |
 | `after_seq` | Only records stored after this sequence number |
 | `severity` | Logs: at least this level, as a name (`warn`) or number |
 | `q` | Logs: body contains, case insensitive |
+| `regex` | Logs: body matches this regular expression |
 | `trace_id`, `span_id` | Logs and spans |
 | `name` | Span name or metric name equals |
 | `kind`, `status` | Spans: `server`, `client`, ...; `unset`, `ok`, `error` |
 | `quantile` | Series: comma separated, default `0.5,0.95,0.99` |
 | `points` | Series: recent points per series. Default 100, 0 for latest only |
 | `within` | Services: adds `active`, true if seen within this duration |
+
+`attr` and `resource` conditions:
+
+| Form | Matches when the attribute |
+| --- | --- |
+| `key=value` | equals the value |
+| `key!=value` | differs from the value, or is absent |
+| `key^=prefix` | starts with the prefix |
+| `key~=regex` | matches the regular expression |
+| `key` | is present |
+| `!key` | is absent |
+
+Values are compared as text. Regular expressions use the syntax of the
+Rust `regex` crate and match anywhere unless anchored; `(?i)` makes one
+case insensitive. Encode `=`, `^` and `&` in a URL, or let curl do it:
+
+    curl -G localhost:4319/api/logs --data-urlencode 'attr=db^=orders'
 
 `/api/logs` and `/api/spans` return `last_seq`, and `/api/stats` returns
 the newest sequence number overall. Pass either back as `after_seq` to see

@@ -162,6 +162,19 @@ async fn http_protobuf_logs_can_be_filtered() {
     assert_eq!(api(&r, "/api/logs?severity=warn").await["total"], 2);
     assert_eq!(api(&r, "/api/logs?q=timeout").await["total"], 1);
     assert_eq!(api(&r, "/api/logs?attr=db%3Dorders").await["total"], 2);
+    assert_eq!(api(&r, "/api/logs?attr=db").await["total"], 2);
+    assert_eq!(api(&r, "/api/logs?attr=!db").await["total"], 1);
+    assert_eq!(api(&r, "/api/logs?attr=db!%3Dorders").await["total"], 1);
+    assert_eq!(api(&r, "/api/logs?attr=db%5E%3Dord").await["total"], 2);
+    assert_eq!(api(&r, "/api/logs?attr=db~%3D%5Eo.*s%24").await["total"], 2);
+    assert_eq!(
+        api(&r, "/api/logs?resource=deployment%5E%3Dde").await["total"],
+        3
+    );
+    assert_eq!(
+        api(&r, "/api/logs?regex=after%20%5Cd%2Bs%24").await["total"],
+        1
+    );
     assert_eq!(
         api(&r, "/api/logs?resource=deployment%3Dprod").await["total"],
         0
@@ -198,6 +211,12 @@ async fn http_protobuf_logs_can_be_filtered() {
         .await
         .unwrap();
     assert_eq!(bad.status(), 400);
+    let bad_regex = client()
+        .get(format!("http://{}/api/logs?regex=(", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_regex.status(), 400);
 }
 
 #[tokio::test]

@@ -12,11 +12,12 @@ pub struct Params {
     pub service: Option<String>,
     pub since: Option<u64>,
     pub until: Option<u64>,
-    pub attrs: Vec<(String, String)>,
-    pub resource: Vec<(String, String)>,
+    pub attrs: Vec<AttrFilter>,
+    pub resource: Vec<AttrFilter>,
     pub limit: Option<usize>,
     pub severity: Option<i32>,
     pub q: Option<String>,
+    pub regex: Option<regex::Regex>,
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
     pub name: Option<String>,
@@ -31,10 +32,72 @@ pub struct Params {
     pub after_seq: Option<u64>,
 }
 
-fn key_value(v: &str) -> Result<(String, String), String> {
-    v.split_once('=')
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .ok_or_else(|| format!("expected key=value, got '{v}'"))
+/// One `attr` or `resource` condition.
+#[derive(Debug)]
+pub struct AttrFilter {
+    key: String,
+    op: AttrOp,
+}
+
+#[derive(Debug)]
+enum AttrOp {
+    Exists,
+    Absent,
+    Eq(String),
+    Ne(String),
+    Prefix(String),
+    Regex(regex::Regex),
+}
+
+fn pattern(v: &str) -> Result<regex::Regex, String> {
+    regex::Regex::new(v).map_err(|e| format!("bad regular expression '{v}': {e}"))
+}
+
+impl AttrFilter {
+    /// `key=value`, `key!=value`, `key^=prefix`, `key~=regex`, `key` for
+    /// present and `!key` for absent.
+    fn parse(v: &str) -> Result<AttrFilter, String> {
+        let (key, op) = match v.split_once('=') {
+            None => match v.strip_prefix('!') {
+                Some(key) => (key, AttrOp::Absent),
+                None => (v, AttrOp::Exists),
+            },
+            Some((left, value)) => {
+                if let Some(key) = left.strip_suffix('!') {
+                    (key, AttrOp::Ne(value.to_owned()))
+                } else if let Some(key) = left.strip_suffix('^') {
+                    (key, AttrOp::Prefix(value.to_owned()))
+                } else if let Some(key) = left.strip_suffix('~') {
+                    (key, AttrOp::Regex(pattern(value)?))
+                } else {
+                    (left, AttrOp::Eq(value.to_owned()))
+                }
+            }
+        };
+        if key.is_empty() {
+            return Err(format!("missing attribute key in '{v}'"));
+        }
+        Ok(AttrFilter {
+            key: key.to_owned(),
+            op,
+        })
+    }
+
+    /// A missing attribute fails every comparison except `!=` and `!key`.
+    fn matches(&self, set: &Attrs) -> bool {
+        let Some(value) = attr_get(set, &self.key) else {
+            return matches!(self.op, AttrOp::Absent | AttrOp::Ne(_));
+        };
+        let text = value.as_text();
+        match &self.op {
+            AttrOp::Exists => true,
+            AttrOp::Absent => false,
+            AttrOp::Eq(v) => text == *v,
+            AttrOp::Ne(v) => text != *v,
+            AttrOp::Prefix(v) => text.starts_with(v.as_str()),
+            AttrOp::Regex(r) => r.is_match(&text),
+        }
+    }
 }
 
 fn duration(v: &str) -> Result<Duration, String> {
@@ -78,8 +141,8 @@ impl Params {
                 "service" => p.service = Some(v),
                 "since" => p.since = Some(time(&v)?),
                 "until" => p.until = Some(time(&v)?),
-                "attr" => p.attrs.push(key_value(&v)?),
-                "resource" => p.resource.push(key_value(&v)?),
+                "attr" => p.attrs.push(AttrFilter::parse(&v)?),
+                "resource" => p.resource.push(AttrFilter::parse(&v)?),
                 "limit" => p.limit = Some(number(&k, &v)?),
                 "severity" => {
                     p.severity = Some(match severity_from_name(&v) {
@@ -88,6 +151,7 @@ impl Params {
                     })
                 }
                 "q" => p.q = Some(v.to_lowercase()),
+                "regex" => p.regex = Some(pattern(&v)?),
                 "trace_id" => p.trace_id = Some(v.to_lowercase()),
                 "span_id" => p.span_id = Some(v.to_lowercase()),
                 "name" => p.name = Some(v),
@@ -120,10 +184,7 @@ impl Params {
     }
 
     fn base(&self, seq: u64, res: &Resource, attrs: &Attrs, time_ns: u64) -> bool {
-        let eq = |set: &Attrs, want: &[(String, String)]| {
-            want.iter()
-                .all(|(k, v)| attr_get(set, k).is_some_and(|a| a.as_text() == *v))
-        };
+        let eq = |set: &Attrs, want: &[AttrFilter]| want.iter().all(|f| f.matches(set));
         self.after_seq.is_none_or(|a| seq > a)
             && self.service.as_ref().is_none_or(|s| *s == res.service)
             && self.since.is_none_or(|t| time_ns >= t)
@@ -141,6 +202,10 @@ impl Params {
                 .q
                 .as_ref()
                 .is_none_or(|q| l.body.as_text().to_lowercase().contains(q))
+            && self
+                .regex
+                .as_ref()
+                .is_none_or(|r| r.is_match(&l.body.as_text()))
     }
 
     pub fn point(&self, p: &MetricPoint) -> bool {
@@ -695,6 +760,33 @@ mod tests {
         // A span or a child that ends before it starts.
         assert_eq!(self_ns(20, 10, vec![(0, 100)]), 0);
         assert_eq!(self_ns(0, 50, vec![(40, 10)]), 50);
+    }
+
+    #[test]
+    fn attribute_filters_parse_every_operator() {
+        let set: Attrs = vec![("db".to_owned(), Value::String("orders-eu".to_owned()))];
+        let check = |filter: &str| AttrFilter::parse(filter).unwrap().matches(&set);
+        assert!(check("db=orders-eu"));
+        assert!(!check("db=orders"));
+        assert!(check("db!=orders"));
+        assert!(!check("db!=orders-eu"));
+        assert!(check("db^=orders"));
+        assert!(!check("db^=users"));
+        assert!(check("db~=^orders-(eu|us)$"));
+        assert!(!check("db~=^users"));
+        assert!(check("db"));
+        assert!(!check("!db"));
+        // An attribute that is not there.
+        assert!(!check("host"));
+        assert!(check("!host"));
+        assert!(check("host!=a"));
+        assert!(!check("host=a"));
+        assert!(!check("host^=a"));
+        // A value may itself contain an equals sign.
+        let set: Attrs = vec![("query".to_owned(), Value::String("a=b".to_owned()))];
+        assert!(AttrFilter::parse("query=a=b").unwrap().matches(&set));
+        assert!(AttrFilter::parse("db~=(").is_err());
+        assert!(AttrFilter::parse("=x").is_err());
     }
 
     #[test]
