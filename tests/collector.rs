@@ -1182,6 +1182,65 @@ async fn overview_counts_per_service_and_lists_recent_errors() {
 }
 
 #[tokio::test]
+async fn trace_is_returned_as_a_tree_with_self_time() {
+    let r = start().await;
+    let ms = 1_000_000u64;
+    let span = |id: u8, parent: Option<u8>, start: u64, end: u64| Span {
+        trace_id: vec![9; 16],
+        span_id: vec![id; 8],
+        parent_span_id: parent.map(|p| vec![p; 8]).unwrap_or_default(),
+        name: format!("span {id}"),
+        start_time_unix_nano: 1_000 * ms + start * ms,
+        end_time_unix_nano: 1_000 * ms + end * ms,
+        ..Default::default()
+    };
+    let req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource("api"),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![
+                    // Sent out of order on purpose.
+                    span(3, Some(2), 20, 30),
+                    span(4, Some(1), 60, 90),
+                    span(1, None, 0, 100),
+                    span(2, Some(1), 10, 50),
+                    // Its parent never arrived.
+                    span(5, Some(77), 40, 45),
+                    // Two spans naming each other as parent.
+                    span(6, Some(7), 200, 210),
+                    span(7, Some(6), 201, 205),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    post(&r, "/v1/traces", req.encode_to_vec()).await;
+
+    let id = "09".repeat(16);
+    let t = api(&r, &format!("/api/traces/{id}")).await;
+    let tree = t["tree"].as_array().unwrap();
+    let names: Vec<&str> = tree.iter().map(|n| n["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["span 1", "span 5", "span 6"]);
+
+    let root = &tree[0];
+    assert_eq!(root["duration_ms"], 100.0);
+    // 100 ms less the children at 10..50 and 60..90.
+    assert_eq!(root["self_ms"], 30.0);
+    assert!(root.get("orphan").is_none());
+    let kids = root["children"].as_array().unwrap();
+    assert_eq!(kids[0]["name"], "span 2");
+    assert_eq!(kids[0]["offset_ms"], 10.0);
+    assert_eq!(kids[0]["self_ms"], 30.0);
+    assert_eq!(kids[0]["children"][0]["name"], "span 3");
+    assert_eq!(kids[1]["name"], "span 4");
+
+    assert_eq!(tree[1]["orphan"], true);
+    assert_eq!(tree[2]["children"][0]["name"], "span 7");
+    assert_eq!(t["spans"].as_array().unwrap().len(), 7);
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

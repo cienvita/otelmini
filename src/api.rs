@@ -159,6 +159,7 @@ async fn trace(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response 
         .into_iter()
         .next()
         .unwrap_or_else(|| json!({}));
+    out["tree"] = query::trace_tree(&spans);
     out["spans"] = spans.iter().map(|s| s.to_json()).collect();
     Json(out).into_response()
 }

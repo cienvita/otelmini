@@ -72,7 +72,7 @@ take is a 400, so a misspelled filter cannot match everything.
 | `/api/logs` | Log records |
 | `/api/spans` | Spans |
 | `/api/traces` | One summary per trace, newest first: root, services, span count, duration, status |
-| `/api/traces/{trace_id}` | The summary and every span of one trace |
+| `/api/traces/{trace_id}` | The summary of one trace, its spans as a tree and as a flat list |
 | `/api/metrics` | Metric names per service, with kind, unit and series count |
 | `/api/series` | Series of a metric: latest point and recent points |
 | `/api/services` | Last-seen time and record counts per `service.name` |
@@ -119,6 +119,12 @@ is.
 A series is one metric name from one resource and scope with one
 attribute set, so two instances of a service that differ in a resource
 attribute such as `service.instance.id` are separate series.
+
+`/api/traces/{trace_id}` returns `tree`, the spans nested under their
+parents with siblings in start order, and `spans`, the full records in
+start order. A tree node has `offset_ms` from the start of the trace,
+`duration_ms`, and `self_ms`, the part of its duration no child covers.
+A span whose parent is not stored is a root marked `orphan`.
 
 Histogram and exponential histogram points carry `count`, `sum` and a
 `quantiles` object estimated by linear interpolation inside the bucket.

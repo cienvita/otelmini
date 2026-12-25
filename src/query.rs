@@ -309,6 +309,102 @@ pub fn trace_summaries(spans: &[Arc<SpanEntry>]) -> Vec<Json> {
     out.into_iter().map(|(_, j)| j).collect()
 }
 
+/// Nanoseconds of `[start, end]` not covered by any of `children`.
+fn self_ns(start: u64, end: u64, mut children: Vec<(u64, u64)>) -> u64 {
+    // Times come from the sender, so a span may end before it starts.
+    if end <= start {
+        return 0;
+    }
+    children.sort();
+    let mut covered = 0;
+    let mut at = start;
+    for (s, e) in children {
+        let s = s.clamp(at, end);
+        let e = e.clamp(s, end);
+        covered += e - s;
+        at = e;
+    }
+    (end - start).saturating_sub(covered)
+}
+
+/// The spans of one trace nested under their parents, siblings ordered
+/// by start time. A span whose parent is not stored becomes a root and
+/// is marked `orphan`.
+pub fn trace_tree(spans: &[Arc<SpanEntry>]) -> Json {
+    let origin = spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by_key(|&i| spans[i].start_ns);
+    let index: HashMap<&str, usize> = order
+        .iter()
+        .rev()
+        .map(|&i| (spans[i].span_id.as_str(), i))
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); spans.len()];
+    let mut roots = Vec::new();
+    for &i in &order {
+        let parent = spans[i].parent_span_id.as_str();
+        match index.get(parent) {
+            Some(&p) if p != i => children[p].push(i),
+            _ => roots.push(i),
+        }
+    }
+    // Built bottom up with an explicit stack: depth comes from the
+    // sender, and a parent cycle must not loop.
+    const NEW: u8 = 0;
+    const OPEN: u8 = 1;
+    const DONE: u8 = 2;
+    let mut state = vec![NEW; spans.len()];
+    let mut built: Vec<Option<Json>> = vec![None; spans.len()];
+    let mut out = Vec::new();
+    // Spans left over after the roots are in a cycle; each cycle is
+    // entered at its earliest span.
+    for &start in roots.iter().chain(&order) {
+        if state[start] != NEW {
+            continue;
+        }
+        let mut stack = vec![start];
+        while let Some(&i) = stack.last() {
+            if state[i] == NEW {
+                state[i] = OPEN;
+                stack.extend(children[i].iter().rev().filter(|&&c| state[c] == NEW));
+                continue;
+            }
+            stack.pop();
+            if state[i] != OPEN {
+                continue;
+            }
+            state[i] = DONE;
+            let s = &spans[i];
+            let kids: Vec<usize> = children[i]
+                .iter()
+                .copied()
+                .filter(|&c| built[c].is_some())
+                .collect();
+            let intervals = kids
+                .iter()
+                .map(|&c| (spans[c].start_ns, spans[c].end_ns))
+                .collect();
+            let mut node = json!({
+                "span_id": s.span_id,
+                "name": s.name,
+                "service": s.resource.service,
+                "kind": s.kind,
+                "status": s.status.as_str(),
+                "offset_ms": duration_ms(origin, s.start_ns),
+                "duration_ms": duration_ms(s.start_ns, s.end_ns),
+                "self_ms": self_ns(s.start_ns, s.end_ns, intervals) as f64 / 1e6,
+            });
+            if i == start && !s.parent_span_id.is_empty() {
+                node["orphan"] = json!(true);
+            }
+            node["children"] = kids.iter().filter_map(|&c| built[c].take()).collect();
+            built[i] = Some(node);
+        }
+        out.extend(built[start].take());
+    }
+    Json::Array(out)
+}
+
 /// A first look at what is stored: counts per service, then the most
 /// recent error logs and error traces, newest first.
 pub fn overview(
@@ -588,6 +684,17 @@ mod tests {
             // The value is meaningless; the point is that it returns.
             let _ = point_quantile(&h, 0.5);
         }
+    }
+
+    #[test]
+    fn self_time_excludes_overlapping_children_once() {
+        // Children cover 10..40 and 30..60, clipped to the parent 0..50.
+        assert_eq!(self_ns(0, 50, vec![(30, 60), (10, 40)]), 10);
+        assert_eq!(self_ns(0, 50, vec![]), 50);
+        assert_eq!(self_ns(10, 20, vec![(0, 100)]), 0);
+        // A span or a child that ends before it starts.
+        assert_eq!(self_ns(20, 10, vec![(0, 100)]), 0);
+        assert_eq!(self_ns(0, 50, vec![(40, 10)]), 50);
     }
 
     #[test]
