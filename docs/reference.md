@@ -109,6 +109,7 @@ Filters, where they apply:
 | `quantile` | Series: comma separated, default `0.5,0.95,0.99` |
 | `points` | Series: recent points per series. Default 100, 0 for latest only |
 | `within` | Services: adds `active`, true if seen within this duration |
+| `format` | Logs and one trace: `text` for plain lines; `json` is the default |
 
 `attr` and `resource` conditions:
 
@@ -140,6 +141,19 @@ log, span, trace and metric counts with how many are errors, then the
 newest error logs and error traces (`limit` of each, default 5), the
 rejected request and record counts, and the fault mode. It takes
 `service`, `since` and `until`.
+
+With `format=text`, `/api/logs` returns one line per record (time,
+severity, service, body, then attributes as `key=value`) and
+`/api/traces/{trace_id}` returns the tree as indented lines followed by
+the logs of the trace:
+
+    trace 4bf9...4736 error 212.4ms spans=4 errors=1
+           0.0ms GET /orders [web] 212.4ms self=8.1ms
+           3.2ms   GET /api/orders [api] 201.0ms self=12.5ms
+          15.7ms     SELECT orders [api] 188.5ms self=188.5ms ERROR
+
+Each span line has the offset from the start of the trace, the span
+name, its service, its duration and its self time.
 
 `/api/logs/patterns` takes the log filters and groups what matches by
 message, with the parts that vary masked: numbers become `<n>`, UUIDs

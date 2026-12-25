@@ -61,6 +61,17 @@ pub fn with(base: &[&'static str], extra: &[&'static str]) -> Vec<&'static str> 
     base.iter().chain(extra).copied().collect()
 }
 
+fn text(body: String) -> Response {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
 pub fn parse(pairs: Vec<(String, String)>, allowed: &[&str]) -> Result<Params, Response> {
     Params::parse(pairs, allowed).map_err(|e| error(StatusCode::BAD_REQUEST, e))
 }
@@ -122,11 +133,22 @@ async fn services(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response 
 }
 
 async fn logs(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
-    let p = match parse(pairs, &with(LOG_PARAMS, &["limit"])) {
+    let p = match parse(pairs, &with(LOG_PARAMS, &["limit", "format"])) {
         Ok(p) => p,
         Err(r) => return r,
     };
     let items = app.store.logs(|l| p.log(l));
+    if p.text {
+        // The same page as JSON would give, one record per line.
+        let page = page(&items, &p, |l| l.seq, |l| json!(query::log_line(l)));
+        let lines: Vec<&str> = page["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        return text(lines.join("\n") + "\n");
+    }
     Json(page(&items, &p, |l| l.seq, |l| l.to_json())).into_response()
 }
 
@@ -222,7 +244,15 @@ async fn operations(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Respons
     Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
 }
 
-async fn trace(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+async fn trace(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Query(pairs): Pairs,
+) -> Response {
+    let p = match parse(pairs, &["format"]) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let id = id.to_lowercase();
     let mut spans = app.store.spans(|s| s.trace_id == id);
     if spans.is_empty() {
@@ -238,6 +268,24 @@ async fn trace(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response 
     // What was logged inside the trace, in time order.
     let mut logs = app.store.logs(|l| l.trace_id == id);
     logs.sort_by_key(|l| l.effective_time());
+    if p.text {
+        let mut body = format!(
+            "trace {id} {} {:.1}ms spans={} errors={}\n",
+            out["status"].as_str().unwrap_or(""),
+            out["duration_ms"].as_f64().unwrap_or(0.0),
+            out["span_count"],
+            out["error_count"],
+        );
+        body.push_str(&query::tree_text(&out["tree"]));
+        if !logs.is_empty() {
+            body.push_str("logs:\n");
+        }
+        for l in &logs {
+            body.push_str(&query::log_line(l));
+            body.push('\n');
+        }
+        return text(body);
+    }
     out["logs"] = logs.iter().map(|l| l.to_json()).collect();
     Json(out).into_response()
 }

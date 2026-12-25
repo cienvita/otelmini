@@ -33,6 +33,8 @@ pub struct Params {
     pub min_duration: Option<Duration>,
     pub max_duration: Option<Duration>,
     pub sort: Option<String>,
+    /// `format=text` asks for plain lines where an endpoint has them.
+    pub text: bool,
 }
 
 /// One `attr` or `resource` condition.
@@ -209,6 +211,11 @@ impl Params {
                 "min_duration" => p.min_duration = Some(duration(&v)?),
                 "max_duration" => p.max_duration = Some(duration(&v)?),
                 "sort" => p.sort = Some(v),
+                "format" => match v.as_str() {
+                    "text" => p.text = true,
+                    "json" => p.text = false,
+                    _ => return Err(format!("bad format '{v}': expected json or text")),
+                },
                 other => return Err(format!("parameter '{other}' is not handled")),
             }
         }
@@ -423,6 +430,70 @@ pub fn trace_summaries(spans: &[Arc<SpanEntry>]) -> Vec<Json> {
         .collect();
     out.sort_by_key(|t| std::cmp::Reverse(t.0));
     out.into_iter().map(|(_, j)| j).collect()
+}
+
+fn text_time(ns: u64) -> String {
+    time_json(ns).as_str().unwrap_or("-").to_owned()
+}
+
+fn text_attrs(attrs: &Attrs) -> String {
+    attrs
+        .iter()
+        .map(|(k, v)| format!(" {k}={}", v.as_text()))
+        .collect()
+}
+
+/// One log record on one line: time, severity, service, body, then the
+/// attributes as `key=value`.
+pub fn log_line(l: &LogEntry) -> String {
+    let severity = match severity_name(l.effective_severity()) {
+        "" => l.severity_text.as_str(),
+        name => name,
+    };
+    format!(
+        "{} {:<5} {} {}{}",
+        text_time(l.effective_time()),
+        severity,
+        l.resource.service,
+        l.body.as_text().replace('\n', "\\n"),
+        text_attrs(&l.attributes),
+    )
+}
+
+/// A trace as indented lines, one per span, from the output of
+/// `trace_tree`. Each line has the offset from the start of the trace,
+/// the span, its service, its duration and its self time.
+pub fn tree_text(tree: &Json) -> String {
+    let mut out = String::new();
+    // Depth comes from the sender, so no recursion.
+    let mut stack: Vec<(&Json, usize)> = tree
+        .as_array()
+        .map(|a| a.iter().rev().map(|n| (n, 0)).collect())
+        .unwrap_or_default();
+    while let Some((node, depth)) = stack.pop() {
+        let ms = |key: &str| node[key].as_f64().unwrap_or(0.0);
+        let text = |key: &str| node[key].as_str().unwrap_or("");
+        out.push_str(&format!(
+            "{:>10.1}ms {}{} [{}] {:.1}ms self={:.1}ms",
+            ms("offset_ms"),
+            "  ".repeat(depth),
+            text("name"),
+            text("service"),
+            ms("duration_ms"),
+            ms("self_ms"),
+        ));
+        if text("status") == "error" {
+            out.push_str(" ERROR");
+        }
+        if node["orphan"] == true {
+            out.push_str(" (parent not stored)");
+        }
+        out.push('\n');
+        if let Some(children) = node["children"].as_array() {
+            stack.extend(children.iter().rev().map(|c| (c, depth + 1)));
+        }
+    }
+    out
 }
 
 /// Attributes that name what a client span called, most specific first.

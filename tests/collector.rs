@@ -211,6 +211,23 @@ async fn http_protobuf_logs_can_be_filtered() {
         .await
         .unwrap();
     assert_eq!(bad.status(), 400);
+    let text = client()
+        .get(format!(
+            "http://{}/api/logs?format=text&attr=db&limit=1",
+            r.api
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        text.ends_with("ERROR api db Timeout after 5s db=orders\n"),
+        "{text}"
+    );
+    assert_eq!(text.lines().count(), 1);
+
     let bad_regex = client()
         .get(format!("http://{}/api/logs?regex=(", r.api))
         .send()
@@ -1304,6 +1321,36 @@ async fn trace_is_returned_as_a_tree_with_self_time() {
     );
     assert_eq!(api(&r, "/api/traces?min_duration=1s").await["total"], 0);
     assert_eq!(api(&r, "/api/traces?min_duration=200ms").await["total"], 1);
+
+    let as_text = client()
+        .get(format!("http://{}/api/traces/{id}?format=text", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        as_text.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    let lines: Vec<String> = as_text
+        .text()
+        .await
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(lines[0].starts_with(&format!("trace {id} unset 210.0ms spans=7")));
+    assert_eq!(lines[1], "       0.0ms span 1 [api] 100.0ms self=30.0ms");
+    assert_eq!(lines[2], "      10.0ms   span 2 [api] 40.0ms self=30.0ms");
+    assert_eq!(lines[3], "      20.0ms     span 3 [api] 10.0ms self=10.0ms");
+    assert!(lines[5].ends_with("(parent not stored)"), "{}", lines[5]);
+    assert_eq!(lines[8], "logs:");
+    assert!(
+        lines[9].ends_with("ERROR api inside the trace"),
+        "{}",
+        lines[9]
+    );
 
     assert_eq!(tree[1]["orphan"], true);
     assert_eq!(tree[2]["children"][0]["name"], "span 7");
