@@ -80,6 +80,7 @@ take is a 400, so a misspelled filter cannot match everything.
 | `/api/traces` | One summary per trace, newest first: root, services, span count, duration, status |
 | `/api/traces/{trace_id}` | The summary of one trace, its spans as a tree and as a flat list, and its logs |
 | `/api/operations` | Per service, span name and kind: count, errors, error rate and duration quantiles |
+| `/api/graph` | Which service calls which, with call and error counts |
 | `/api/metrics` | Metric names per service, with kind, unit and series count |
 | `/api/series` | Series of a metric: latest point and recent points |
 | `/api/services` | Last-seen time and record counts per `service.name` |
@@ -162,6 +163,13 @@ parents with siblings in start order, `spans`, the full records in
 start order, and `logs`, the log records that carry the trace id. A tree node has `offset_ms` from the start of the trace,
 `duration_ms`, and `self_ms`, the part of its duration no child covers.
 A span whose parent is not stored is a root marked `orphan`.
+
+`/api/graph` takes `since` and `until`. An edge is drawn where a span's
+parent belongs to another service, with the number of `calls`, how many
+were `errors`, and the duration of the called side. A client or producer
+span that no stored span answers gives an edge to what its `peer.service`,
+`db.system.name`, `db.system`, `messaging.system` or `server.address`
+attribute names, marked `external`; that is how a database shows up.
 
 `/api/operations` takes the span filters and groups what matches. Its
 `duration_ms` quantiles are exact, taken from the stored spans and not

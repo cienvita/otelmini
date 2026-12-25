@@ -425,6 +425,90 @@ pub fn trace_summaries(spans: &[Arc<SpanEntry>]) -> Vec<Json> {
     out.into_iter().map(|(_, j)| j).collect()
 }
 
+/// Attributes that name what a client span called, most specific first.
+const PEER_ATTRIBUTES: &[&str] = &[
+    "peer.service",
+    "db.system.name",
+    "db.system",
+    "messaging.system",
+    "server.address",
+    "net.peer.name",
+];
+
+/// Which service calls which. An edge comes from a span whose parent
+/// belongs to another service. A client span that no stored span
+/// answers gives an edge to what its attributes name, marked
+/// `external`, which is how a database or an uninstrumented service
+/// shows up.
+pub fn service_graph(spans: &[Arc<SpanEntry>]) -> Json {
+    #[derive(Default)]
+    struct Edge {
+        external: bool,
+        errors: usize,
+        ms: Vec<f64>,
+    }
+    let by_id: HashMap<(&str, &str), &SpanEntry> = spans
+        .iter()
+        .map(|s| ((s.trace_id.as_str(), s.span_id.as_str()), &**s))
+        .collect();
+    let mut edges: BTreeMap<(String, String), Edge> = BTreeMap::new();
+    let mut add = |from: &str, to: String, external: bool, s: &SpanEntry| {
+        let e = edges.entry((from.to_owned(), to)).or_default();
+        e.external = external;
+        e.errors += usize::from(s.status == SpanStatus::Error);
+        e.ms.push(duration_ms(s.start_ns, s.end_ns));
+    };
+    let mut answered: std::collections::HashSet<(&str, &str)> = Default::default();
+    for s in spans {
+        let parent = (s.trace_id.as_str(), s.parent_span_id.as_str());
+        if let Some(p) = by_id.get(&parent)
+            && p.resource.service != s.resource.service
+        {
+            answered.insert(parent);
+            add(&p.resource.service, s.resource.service.clone(), false, s);
+        }
+    }
+    for s in spans {
+        if !matches!(s.kind, "client" | "producer")
+            || answered.contains(&(s.trace_id.as_str(), s.span_id.as_str()))
+        {
+            continue;
+        }
+        let peer = PEER_ATTRIBUTES
+            .iter()
+            .find_map(|k| attr_get(&s.attributes, k))
+            .map(Value::as_text);
+        if let Some(peer) = peer.filter(|p| !p.is_empty()) {
+            add(&s.resource.service, peer, true, s);
+        }
+    }
+    let services: BTreeSet<&str> = spans.iter().map(|s| s.resource.service.as_str()).collect();
+    let list: Vec<Json> = edges
+        .iter_mut()
+        .map(|((from, to), e)| {
+            e.ms.sort_by(f64::total_cmp);
+            json!({
+                "from": from,
+                "to": to,
+                "external": e.external,
+                "calls": e.ms.len(),
+                "errors": e.errors,
+                "duration_ms": {
+                    "p50": nearest_rank(&e.ms, 0.5),
+                    "p95": nearest_rank(&e.ms, 0.95),
+                },
+            })
+        })
+        .collect();
+    let external: BTreeSet<&str> = edges
+        .iter()
+        .filter(|(_, e)| e.external)
+        .map(|((_, to), _)| to.as_str())
+        .filter(|to| !services.contains(to))
+        .collect();
+    json!({ "services": services, "external": external, "edges": list })
+}
+
 /// A log body with the parts that vary from one occurrence to the next
 /// replaced: numbers by `<n>`, UUIDs by `<uuid>` and other hex ids by
 /// `<hex>`.

@@ -1649,6 +1649,75 @@ async fn logs_are_grouped_by_pattern() {
 }
 
 #[tokio::test]
+async fn graph_shows_which_service_calls_which() {
+    let r = start().await;
+    let span = |id: u8, parent: Option<u8>, kind: i32, attrs: Vec<KeyValue>, error: bool| Span {
+        trace_id: vec![5; 16],
+        span_id: vec![id; 8],
+        parent_span_id: parent.map(|p| vec![p; 8]).unwrap_or_default(),
+        name: format!("span {id}"),
+        kind,
+        attributes: attrs,
+        start_time_unix_nano: 1_000_000_000,
+        end_time_unix_nano: 1_020_000_000,
+        status: Some(opentelemetry_proto::tonic::trace::v1::Status {
+            code: if error { 2 } else { 0 },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let send = |service: &'static str, spans: Vec<Span>| {
+        let r = &r;
+        async move {
+            let req = ExportTraceServiceRequest {
+                resource_spans: vec![ResourceSpans {
+                    resource: resource(service),
+                    scope_spans: vec![ScopeSpans {
+                        spans,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            };
+            post(r, "/v1/traces", req.encode_to_vec()).await;
+        }
+    };
+    // web: server span 1, client span 2 calling api.
+    send(
+        "web",
+        vec![
+            span(1, None, 2, vec![], false),
+            span(2, Some(1), 3, vec![], false),
+        ],
+    )
+    .await;
+    // api: server span 3 answering it, then a database call that fails.
+    send(
+        "api",
+        vec![
+            span(3, Some(2), 2, vec![], false),
+            span(4, Some(3), 3, vec![kv("db.system", "postgresql")], true),
+        ],
+    )
+    .await;
+
+    let g = api(&r, "/api/graph").await;
+    assert_eq!(g["services"], json!(["api", "web"]));
+    assert_eq!(g["external"], json!(["postgresql"]));
+    let edges = g["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2, "{edges:?}");
+    assert_eq!(edges[0]["from"], "api");
+    assert_eq!(edges[0]["to"], "postgresql");
+    assert_eq!(edges[0]["external"], true);
+    assert_eq!(edges[0]["errors"], 1);
+    assert_eq!(edges[1]["from"], "web");
+    assert_eq!(edges[1]["to"], "api");
+    assert_eq!(edges[1]["external"], false);
+    assert_eq!(edges[1]["calls"], 1);
+    assert_eq!(edges[1]["duration_ms"]["p50"], 20.0);
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

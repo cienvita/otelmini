@@ -197,6 +197,15 @@ async fn traces(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
 }
 
+/// Which service calls which, from the spans in the time range.
+async fn graph(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let p = match parse(pairs, &["since", "until"]) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    Json(query::service_graph(&app.store.spans(|s| p.span(s)))).into_response()
+}
+
 /// Span statistics per operation.
 async fn operations(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let p = match parse(pairs, &with(SPAN_PARAMS, &["limit", "sort"])) {
@@ -299,6 +308,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/traces", get(traces))
         .route("/api/traces/{trace_id}", get(trace))
         .route("/api/operations", get(operations))
+        .route("/api/graph", get(graph))
         .route("/api/metrics", get(metrics))
         .route("/api/series", get(series))
         .with_state(app)
