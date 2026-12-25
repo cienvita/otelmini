@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/cienvita/otelmini/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cienvita/otelmini/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
+[![Rust 1.96+](https://img.shields.io/badge/rust-1.96%2B-orange.svg)](Cargo.toml)
 
 An OTLP collector for development and test environments. It accepts logs,
 metrics and traces over OTLP/HTTP and OTLP/gRPC, keeps them in memory, and

@@ -31,6 +31,16 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  # The oldest Rust that builds it, as Cargo.toml declares.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          version=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --all-targets --locked
+
   sdk-checks:
     runs-on: ubuntu-latest
     steps:
