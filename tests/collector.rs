@@ -572,7 +572,7 @@ async fn grpc_request_over_the_size_limit_is_refused_and_counted() {
 }
 
 #[tokio::test]
-async fn grpc_body_limit_applies_to_uncompressed_messages() {
+async fn grpc_body_limit_applies_to_the_message_as_sent() {
     let r = start_with(Limits {
         max_body_bytes: 1024,
         max_decompressed_bytes: 1 << 20,
@@ -586,12 +586,23 @@ async fn grpc_body_limit_applies_to_uncompressed_messages() {
     assert_eq!(err.code(), tonic::Code::ResourceExhausted);
     grpc.export(sample_logs()).await.unwrap();
 
-    // A gzip message is held to the decompressed limit only.
+    // The same message is small once gzipped, and is accepted.
     let mut gz = grpc.send_compressed(CompressionEncoding::Gzip);
     gz.export(big).await.unwrap();
 
+    // One that is still over the limit after gzip is not. Hex of a
+    // counter does not compress below the limit.
+    let noise: String = (0..4000u32)
+        .map(|i| format!("{:08x}", i.wrapping_mul(2654435761)))
+        .collect();
+    let err = gz
+        .export(logs("api", vec![log(9, &noise, vec![])]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
     let stats = api(&r, "/api/stats").await;
-    assert_eq!(stats["signals"]["logs"]["total"]["rejected_requests"], 1);
+    assert_eq!(stats["signals"]["logs"]["total"]["rejected_requests"], 2);
     assert_eq!(stats["stored"]["logs"], 4);
 }
 

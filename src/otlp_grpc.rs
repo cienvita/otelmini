@@ -41,8 +41,8 @@ impl Svc {
     /// message over `max_body_bytes`.
     ///
     /// tonic limits the decoded message only, which is the decompressed
-    /// limit. A gzip message is held to that limit alone, because its
-    /// size as sent is not visible here.
+    /// limit. The size of a gzip message as sent is not visible here;
+    /// `account` limits that on the body.
     fn unpack<T: Message>(&self, request: Request<T>) -> Result<(String, T, usize), Status> {
         let sender = request
             .extensions()
@@ -124,7 +124,32 @@ async fn account(
     if let (Some(signal), true) = (signal, gzip) {
         app.store.record_compressed(signal, &sender);
     }
-    let resp = next.run(req).await;
+    // The service sees a gzip message only after decompression, so its
+    // size as sent is limited here, on the body. 5 bytes are the gRPC
+    // message header.
+    let req = if gzip {
+        let max = app.limits.max_body_bytes.saturating_add(5);
+        req.map(|b| axum::body::Body::new(http_body_util::Limited::new(b, max)))
+    } else {
+        req
+    };
+    let mut resp = next.run(req).await;
+    // tonic reports a body cut off by the limit above as UNKNOWN.
+    let over_limit = gzip
+        && resp.headers().get("grpc-status").is_some_and(|v| v == "2")
+        && resp
+            .headers()
+            .get("grpc-message")
+            .and_then(|v| v.to_str().ok())
+            // The message is percent encoded on the wire.
+            .is_some_and(|m| m.replace("%20", " ").contains("length limit exceeded"));
+    if over_limit {
+        let max = app.limits.max_body_bytes;
+        let status =
+            Status::resource_exhausted(format!("compressed message is larger than {max} bytes"));
+        let (parts, body) = status.into_http::<tonic::body::Body>().into_parts();
+        resp = HttpResponse::from_parts(parts, axum::body::Body::new(body));
+    }
     let header = |name: &str| {
         resp.headers()
             .get(name)

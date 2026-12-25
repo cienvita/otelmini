@@ -871,6 +871,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures-util",
+ "http-body-util",
  "humantime",
  "hyper",
  "hyper-util",

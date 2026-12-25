@@ -24,8 +24,7 @@ and metrics with an empty name. Each refused request and each partial
 refusal writes a log line with the reason.
 
 Size limits are `--max-body-bytes` for the body as sent and
-`--max-decompressed-bytes` for the body after gzip. Over gRPC a gzip
-message is held to the decompressed limit only.
+`--max-decompressed-bytes` for the body after gzip, on both transports.
 
 In OTLP/JSON a non-finite double written as a string (`"NaN"`,
 `"Infinity"`) is not accepted and fails the whole request with 400.
