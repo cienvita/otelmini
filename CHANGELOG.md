@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Fixed
+
+* `/api/expect` compares a large integer value exactly against a bound
+  written as a float.
+* Log patterns keep a UUID whole when a number and a dot come before it.
+
 ## 0.2.1 - 2026-12-25
 
 Fixed

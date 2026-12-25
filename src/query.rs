@@ -179,6 +179,23 @@ pub enum Bound {
     Float(f64),
 }
 
+/// How an integer compares with a finite float, without turning the
+/// integer into a float, which rounds above 2^53.
+fn int_to_float(i: i64, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Greater, Less};
+    // 2^63 is the first float above every i64.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    if f.is_nan() || f >= LIMIT {
+        return Less;
+    }
+    if f < -LIMIT {
+        return Greater;
+    }
+    // Within range, the whole part of the float is an i64 exactly.
+    let whole = f.trunc();
+    i.cmp(&(whole as i64)).then(0.0_f64.total_cmp(&(f - whole)))
+}
+
 impl Bound {
     fn parse(k: &str, v: &str) -> Result<Bound, String> {
         match v.parse::<i64>() {
@@ -192,8 +209,9 @@ impl Bound {
     pub fn compare(&self, value: &Json) -> Option<std::cmp::Ordering> {
         match (value.as_i64(), self) {
             (Some(v), Bound::Int(b)) => Some(v.cmp(b)),
-            (_, Bound::Int(b)) => value.as_f64()?.partial_cmp(&(*b as f64)),
-            (_, Bound::Float(b)) => value.as_f64()?.partial_cmp(b),
+            (Some(v), Bound::Float(b)) => Some(int_to_float(v, *b)),
+            (None, Bound::Int(b)) => Some(int_to_float(*b, value.as_f64()?).reverse()),
+            (None, Bound::Float(b)) => value.as_f64()?.partial_cmp(b),
         }
     }
 }
@@ -639,10 +657,12 @@ pub fn service_graph(spans: &[Arc<SpanEntry>]) -> Json {
 /// `<hex>`.
 pub fn mask(body: &str) -> String {
     // A UUID, a decimal with an optional unit, or a run of letters and
-    // digits. What kind of run it is gets decided below.
+    // digits. What kind of run it is gets decided below. The UUID takes
+    // a number and dot in front of it along, or the decimal alternative
+    // would claim them and the start of the UUID with them.
     static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b|[0-9]+\.[0-9]+[A-Za-z]*\b|[0-9A-Za-z]+",
+            r"(?:\b[0-9]+\.)?\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b|[0-9]+\.[0-9]+[A-Za-z]*\b|[0-9A-Za-z]+",
         )
         .expect("a valid pattern")
     });
@@ -653,8 +673,9 @@ pub fn mask(body: &str) -> String {
             if digits == 0 {
                 return m.to_owned();
             }
-            if m.len() == 36 && m.contains('-') {
-                return "<uuid>".to_owned();
+            if m.len() >= 36 && m.contains('-') {
+                let numbered = m.len() > 36;
+                return format!("{}<uuid>", if numbered { "<n>." } else { "" });
             }
             if m.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 return "<n>".to_owned();
@@ -1937,6 +1958,14 @@ mod tests {
             mask("Service.2c2bd053-088a-444a-b65f-345aa44a9396 up"),
             "Service.<uuid> up"
         );
+        // A number and a dot before a UUID, whatever the UUID starts with.
+        for id in [
+            "1234abcd-1234-1234-1234-123456789012",
+            "2c2bd053-088a-444a-b65f-345aa44a9396",
+            "abcd1234-1234-1234-1234-123456789012",
+        ] {
+            assert_eq!(mask(&format!("shard 3.{id} up")), "shard <n>.<uuid> up");
+        }
         assert_eq!(mask("http2 to 10.0.0.12:8080"), "http<n> to <n>.<n>:<n>");
     }
 
@@ -1979,6 +2008,23 @@ mod tests {
             Some(std::cmp::Ordering::Less)
         );
         assert!(Bound::parse("value_max", "NaN").is_err());
+        // A bound written as a float is still compared exactly.
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let parse = |v: &str| Bound::parse("value_max", v).unwrap();
+        assert_eq!(parse("9007199254740992.0").compare(&above), Some(Greater));
+        assert_eq!(parse("9.007199254740992e15").compare(&above), Some(Greater));
+        // Above every i64, so it parses as a float.
+        assert_eq!(
+            parse("9223372036854775808").compare(&json!(i64::MAX)),
+            Some(Less)
+        );
+        assert_eq!(parse("-1e30").compare(&json!(i64::MIN)), Some(Greater));
+        assert_eq!(parse("2.5").compare(&json!(2)), Some(Less));
+        assert_eq!(parse("-2.5").compare(&json!(-2)), Some(Greater));
+        assert_eq!(parse("1e3").compare(&json!(1000)), Some(Equal));
+        // An integer bound against a float value.
+        assert_eq!(parse("2").compare(&json!(2.5)), Some(Greater));
+        assert_eq!(parse("3").compare(&json!(2.5)), Some(Less));
     }
 
     #[test]

@@ -297,7 +297,7 @@ With no bound given it expects at least one match. The answer has
 of the matching records in `items`, which for `max=0` are the ones that
 should not be there. Value bounds apply to sums and gauges; a histogram
 has no single value and fails them. A bound must be a finite number,
-and integer bounds are compared with integer values exactly.
+and integer values are compared exactly, however large.
 
 ### Reset
 
