@@ -86,6 +86,12 @@ pre { font: .9em/1.45 var(--mono); margin: 0; padding: .65rem .8rem; white-space
 .exc pre { padding: .4rem 0 0; color: var(--muted); }
 form.fault { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: .6rem 1rem; padding: .9rem; }
 form.fault label { display: grid; gap: .2rem; color: var(--muted); }
+.chart { padding: .6rem .8rem; }
+.chart svg { display: block; width: 100%; height: 11rem; }
+.chart .grid { stroke: var(--line); stroke-width: 1; }
+.chart .line { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.chart .line.second { stroke: var(--warn); }
+.chart .axis { display: flex; justify-content: space-between; color: var(--muted); font-size: .9em; }
 #problem { background: var(--error-soft); color: var(--error); padding: .5rem .8rem; border-radius: 4px; margin-bottom: .75rem; }
 @media (max-width: 720px) {
   body { grid-template-columns: 1fr; }
@@ -171,6 +177,51 @@ function toggleDetail(row, build) {
   if (next && next.classList.contains("detail")) { next.remove(); return; }
   row.after(h("tr", { class: "detail" }, h("td", { colspan: row.children.length }, build())));
 }
+// A line chart of [time in ms, value] series on a shared scale.
+function chart(lines, unit) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+  const all = lines.flatMap((l) => l.points);
+  const t0 = Math.min(...all.map((p) => p[0])), t1 = Math.max(...all.map((p) => p[0]));
+  let lo = Math.min(0, ...all.map((p) => p[1])), hi = Math.max(...all.map((p) => p[1]));
+  if (hi === lo) hi = lo + 1;
+  const W = 1000, H = 200;
+  const x = (t) => t1 === t0 ? W / 2 : (t - t0) / (t1 - t0) * W;
+  const y = (v) => H - (v - lo) / (hi - lo) * (H - 8) - 4;
+  const root = svg("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none", role: "img",
+    "aria-label": lines.map((l) => l.label).join(" and ") + " over time" });
+  for (const f of [0, 0.5, 1]) root.append(svg("line", { class: "grid", x1: 0, x2: W, y1: y(lo + (hi - lo) * f), y2: y(lo + (hi - lo) * f) }));
+  lines.forEach((l, i) => root.append(svg("polyline", { class: "line" + (i ? " second" : ""),
+    points: l.points.map((p) => x(p[0]).toFixed(1) + "," + y(p[1]).toFixed(1)).join(" ") })));
+  const fmt = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : +v.toFixed(3)) + (unit ? " " + unit : "");
+  return h("div", { class: "chart" },
+    h("div", { class: "axis" }, h("span", null, "Top line " + fmt(hi) + ", bottom " + fmt(lo)),
+      h("span", null, lines.map((l, i) => h("span", { class: i ? "warn" : null, style: "margin-left:1rem" }, l.label)))),
+    root,
+    h("div", { class: "axis" }, h("span", null, clock(new Date(t0).toISOString())), h("span", null, clock(new Date(t1).toISOString()))));
+}
+// What to draw for one series: a gauge as it is, a counter as its
+// rate between points, a histogram as two percentiles.
+function seriesLines(s) {
+  const at = (p) => Date.parse(p.time || p.received);
+  const pts = s.points || [];
+  if (pts.length && pts[0].quantiles) {
+    return { unit: s.unit, lines: [["0.5", "Median"], ["0.95", "95th percentile"]]
+      .map(([q, label]) => ({ label, points: pts.filter((p) => p.quantiles[q] != null).map((p) => [at(p), p.quantiles[q]]) })) };
+  }
+  if (s.kind === "sum" && s.monotonic) {
+    const rate = [];
+    for (let i = 1; i < pts.length; i++) {
+      const dt = (at(pts[i]) - at(pts[i - 1])) / 1000;
+      // Delta points are growth already; cumulative ones are differenced, and a drop is a restart.
+      const grew = s.temporality === "delta" ? pts[i].value : pts[i].value - pts[i - 1].value;
+      if (dt > 0 && grew >= 0) rate.push([at(pts[i]), grew / dt]);
+    }
+    return { unit: "per second", lines: [{ label: "Rate", points: rate }] };
+  }
+  return { unit: s.unit, lines: [{ label: "Value", points: pts.filter((p) => p.value != null).map((p) => [at(p), p.value]) }] };
+}
+
 const traceLink = (id) => id ? h("a", { href: "#/trace/" + id, class: "data", onclick: (e) => e.stopPropagation() }, id.slice(0, 8)) : "";
 
 const views = {
@@ -354,7 +405,22 @@ const views = {
   async metrics(root) {
     const r = await call("/api/metrics/values" + scope());
     root.append(h("h2", null, "Metrics"));
-    root.append(h("p", { class: "muted" }, "The latest value of every series."));
+    root.append(h("p", { class: "muted" }, "The latest value of every series. Pick one to see it over time."));
+    const overTime = (m, row) => toggleDetail(row, () => {
+      const box = h("div", { class: "chart muted" }, "Loading the stored points");
+      const p = new URLSearchParams({ name: m.name, service: m.service, points: 500, quantile: "0.5,0.95" });
+      if ($("since").value) p.set("since", $("since").value);
+      for (const [k, v] of Object.entries(m.attributes || {})) p.append("attr", k + "=" + show(v));
+      call("/api/series?" + p).then((r) => {
+        const s = r.items.find((s) => (s.scope || "") === (m.scope || "") && (s.resource["service.instance.id"] || "") === (m.instance || "")
+          && Object.keys(s.attributes).length === Object.keys(m.attributes || {}).length) || r.items[0];
+        const drawn = s ? seriesLines(s) : { lines: [] };
+        const lines = drawn.lines.filter((l) => l.points.length > 1);
+        box.replaceWith(lines.length ? chart(lines, drawn.unit)
+          : h("div", { class: "chart muted" }, "Not enough points yet to draw a line: " + (s ? s.point_count : 0) + " stored. A counter needs three, anything else two."));
+      }).catch((e) => { box.textContent = "Could not load the points: " + e.message; });
+      return box;
+    });
     root.append(table([
       { title: "Service", cell: (m) => [m.service, m.instance ? h("span", { class: "muted" }, " " + m.instance) : ""] },
       { title: "Metric", cls: "data", cell: (m) => [m.name, " ", h("span", { class: "muted" }, pairs(m.attributes))] },
@@ -363,7 +429,7 @@ const views = {
         : "count " + num(m.count) + ", " + Object.entries(m.quantiles || {}).map(([q, v]) => "p" + +(q * 100).toFixed(4) + " " + (v == null ? "-" : (+v).toFixed(1))).join(", ") },
       { title: "Unit", cell: (m) => m.unit || "" },
       { title: "Per second", n: 1, cell: (m) => m.per_second == null ? "" : m.per_second.toFixed(3) },
-    ], r.items));
+    ], r.items, overTime));
   },
 
   async exceptions(root) {

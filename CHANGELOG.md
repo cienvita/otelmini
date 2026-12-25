@@ -5,8 +5,8 @@
 Added
 
 * A page for people at `/` on the admin port: overview, logs, traces
-  with a waterfall, operations, metrics, exceptions, changes since a
-  mark, and fault controls.
+  with a waterfall, operations, metrics with a chart over time,
+  exceptions, changes since a mark, and fault controls.
 
 Fixed
 

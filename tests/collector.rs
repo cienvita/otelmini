@@ -2565,6 +2565,7 @@ async fn the_page_is_served_on_the_admin_port_only() {
         "/api/traces/",
         "/api/spans/slow",
         "/api/metrics/values",
+        "/api/series",
         "/api/exceptions",
         "/api/diff",
         "/api/fault",
