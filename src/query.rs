@@ -4,7 +4,7 @@
 use crate::model::*;
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
@@ -423,6 +423,83 @@ pub fn trace_summaries(spans: &[Arc<SpanEntry>]) -> Vec<Json> {
         .collect();
     out.sort_by_key(|t| std::cmp::Reverse(t.0));
     out.into_iter().map(|(_, j)| j).collect()
+}
+
+/// A log body with the parts that vary from one occurrence to the next
+/// replaced: numbers by `<n>`, UUIDs by `<uuid>` and other hex ids by
+/// `<hex>`.
+pub fn mask(body: &str) -> String {
+    static VARIABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{8,}\b|\d+(?:\.\d+)?",
+        )
+        .expect("a valid pattern")
+    });
+    VARIABLE
+        .replace_all(body, |c: &regex::Captures| {
+            let m = &c[0];
+            if m.len() == 36 && m.contains('-') {
+                "<uuid>".to_owned()
+            } else if m.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                "<n>".to_owned()
+            } else if m.bytes().any(|b| b.is_ascii_digit()) {
+                "<hex>".to_owned()
+            } else {
+                // A word that happens to be made of hex letters.
+                m.to_owned()
+            }
+        })
+        .into_owned()
+}
+
+/// Logs grouped by message pattern, most frequent first. The pattern is
+/// the message template when the sender attached one, as .NET does in
+/// `{OriginalFormat}`, and the masked body otherwise.
+pub fn log_patterns(logs: &[Arc<LogEntry>]) -> Vec<Json> {
+    struct Group<'a> {
+        count: usize,
+        severity: i32,
+        services: BTreeSet<&'a str>,
+        first_ns: u64,
+        last: &'a LogEntry,
+    }
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for l in logs {
+        let pattern = match attr_get(&l.attributes, "{OriginalFormat}") {
+            Some(template) => template.as_text(),
+            None => mask(&l.body.as_text()),
+        };
+        let g = groups.entry(pattern).or_insert(Group {
+            count: 0,
+            severity: 0,
+            services: BTreeSet::new(),
+            first_ns: l.effective_time(),
+            last: l,
+        });
+        g.count += 1;
+        g.severity = g.severity.max(l.effective_severity());
+        g.services.insert(&l.resource.service);
+        g.first_ns = g.first_ns.min(l.effective_time());
+        g.last = l;
+    }
+    let mut out: Vec<(usize, u64, Json)> = groups
+        .into_iter()
+        .map(|(pattern, g)| {
+            let j = json!({
+                "pattern": pattern,
+                "count": g.count,
+                "severity": severity_name(g.severity),
+                "services": g.services,
+                "first": time_json(g.first_ns),
+                "last": time_json(g.last.effective_time()),
+                "example": { "seq": g.last.seq, "body": g.last.body.to_json() },
+            });
+            (g.count, g.last.seq, j)
+        })
+        .collect();
+    // Most frequent first, the more recent of equals first.
+    out.sort_by_key(|g| std::cmp::Reverse((g.0, g.1)));
+    out.into_iter().map(|(_, _, j)| j).collect()
 }
 
 /// The value at quantile `q` of an ascending list, by nearest rank.
@@ -988,6 +1065,18 @@ mod tests {
         assert_eq!(nearest_rank(&v, 0.95), 10.0);
         assert_eq!(nearest_rank(&v, 0.0), 1.0);
         assert_eq!(nearest_rank(&[7.0], 0.99), 7.0);
+    }
+
+    #[test]
+    fn mask_replaces_what_varies() {
+        assert_eq!(
+            mask("order 4711 took 12.5ms for user 550e8400-e29b-41d4-a716-446655440000"),
+            "order <n> took <n>ms for user <uuid>"
+        );
+        assert_eq!(mask("trace 4bf92f3577b34da6 failed"), "trace <hex> failed");
+        // Hex letters alone are a word, and short numbers inside words go.
+        assert_eq!(mask("deadbeef cafe v2"), "deadbeef cafe v<n>");
+        assert_eq!(mask("no variables here"), "no variables here");
     }
 
     #[test]

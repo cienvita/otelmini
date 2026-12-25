@@ -1611,6 +1611,44 @@ async fn operations_summarise_spans_by_name() {
 }
 
 #[tokio::test]
+async fn logs_are_grouped_by_pattern() {
+    let r = start().await;
+    let mut records: Vec<LogRecord> = (0..5)
+        .map(|i| log(17, &format!("order {i} failed after {}ms", i * 7), vec![]))
+        .collect();
+    records.push(log(9, "server started", vec![]));
+    // A sender that attaches the message template.
+    for name in ["ann", "bob"] {
+        records.push(log(
+            9,
+            &format!("hello {name}"),
+            vec![kv("{OriginalFormat}", "hello {Name}")],
+        ));
+    }
+    post(&r, "/v1/logs", logs("api", records).encode_to_vec()).await;
+    post(
+        &r,
+        "/v1/logs",
+        logs("worker", vec![log(13, "order 99 failed after 3ms", vec![])]).encode_to_vec(),
+    )
+    .await;
+
+    let p = api(&r, "/api/logs/patterns").await;
+    assert_eq!(p["total"], 3);
+    let top = &p["items"][0];
+    assert_eq!(top["pattern"], "order <n> failed after <n>ms");
+    assert_eq!(top["count"], 6);
+    assert_eq!(top["severity"], "ERROR");
+    assert_eq!(top["services"], json!(["api", "worker"]));
+    assert_eq!(top["example"]["body"], "order 99 failed after 3ms");
+    assert_eq!(p["items"][1]["pattern"], "hello {Name}");
+    assert_eq!(p["items"][1]["count"], 2);
+
+    let errors = api(&r, "/api/logs/patterns?severity=error&limit=1").await;
+    assert_eq!(errors["items"][0]["count"], 5);
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

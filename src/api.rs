@@ -130,6 +130,18 @@ async fn logs(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     Json(page(&items, &p, |l| l.seq, |l| l.to_json())).into_response()
 }
 
+/// Logs grouped by message pattern, most frequent first.
+async fn log_patterns(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let p = match parse(pairs, &with(LOG_PARAMS, &["limit"])) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let mut items = query::log_patterns(&app.store.logs(|l| p.log(l)));
+    let total = items.len();
+    items.truncate(p.limit.unwrap_or(DEFAULT_LIMIT));
+    Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
+}
+
 async fn spans(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let p = match parse(pairs, &with(SPAN_PARAMS, &["limit"])) {
         Ok(p) => p,
@@ -282,6 +294,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/overview", get(overview))
         .route("/api/services", get(services))
         .route("/api/logs", get(logs))
+        .route("/api/logs/patterns", get(log_patterns))
         .route("/api/spans", get(spans))
         .route("/api/traces", get(traces))
         .route("/api/traces/{trace_id}", get(trace))

@@ -46,6 +46,7 @@ Add `--jsonl-dir <dir>` to also get `logs.jsonl`, `spans.jsonl`,
     curl 'localhost:4319/api/overview?since=5m'
     curl 'localhost:4319/api/services?within=1m'
     curl 'localhost:4319/api/logs?service=api&severity=error&since=5m'
+    curl 'localhost:4319/api/logs/patterns?severity=warn'
     curl 'localhost:4319/api/traces?service=api&status=error'
     curl 'localhost:4319/api/traces/<trace_id>'
     curl 'localhost:4319/api/operations?service=api&sort=duration'

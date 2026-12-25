@@ -75,6 +75,7 @@ take is a 400, so a misspelled filter cannot match everything.
 | --- | --- |
 | `/api/overview` | Per service counts, then the most recent error logs and error traces |
 | `/api/logs` | Log records |
+| `/api/logs/patterns` | Logs grouped by message pattern, most frequent first |
 | `/api/spans` | Spans |
 | `/api/traces` | One summary per trace, newest first: root, services, span count, duration, status |
 | `/api/traces/{trace_id}` | The summary of one trace, its spans as a tree and as a flat list, and its logs |
@@ -138,6 +139,13 @@ log, span, trace and metric counts with how many are errors, then the
 newest error logs and error traces (`limit` of each, default 5), the
 rejected request and record counts, and the fault mode. It takes
 `service`, `since` and `until`.
+
+`/api/logs/patterns` takes the log filters and groups what matches by
+message, with the parts that vary masked: numbers become `<n>`, UUIDs
+`<uuid>` and other hex ids `<hex>`. A record that carries its message
+template in an `{OriginalFormat}` attribute, as .NET logs do, is grouped
+by that. Each group has its `count`, highest `severity`, `services`,
+`first` and `last` time, and the latest record as `example`.
 
 `/api/traces` lists a trace when any of its spans matches the filters.
 `status`, `min_duration` and `max_duration` there apply to the whole
