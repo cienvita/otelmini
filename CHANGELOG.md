@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-25
 
 Added
 
@@ -38,6 +38,10 @@ Changed
 * A gzip gRPC message over `--max-body-bytes` is refused.
 * The container image is configured through `OTELMINI_BIND` and stops
   on SIGTERM.
+
+Fixed
+
+* A slow query no longer holds up ingest.
 
 ## 0.1.1 - 2026-12-24
 
