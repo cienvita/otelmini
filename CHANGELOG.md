@@ -24,6 +24,8 @@ Added
 * `/api/metrics/values`: the latest value of every series.
 * `/api/diff`: what is new since a sequence number.
 * `/api/expect`: one assertion per call, 417 when it fails.
+* `/api/exceptions`: exceptions grouped by type and message.
+* `/api/attributes`: attribute keys with their common values.
 
 Changed
 

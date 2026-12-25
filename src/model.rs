@@ -97,7 +97,7 @@ pub fn time_json(ns: u64) -> Json {
     }
 }
 
-fn id_json(id: &str) -> Json {
+pub(crate) fn id_json(id: &str) -> Json {
     if id.is_empty() {
         Json::Null
     } else {

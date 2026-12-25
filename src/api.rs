@@ -219,6 +219,73 @@ async fn traces(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
 }
 
+/// Attribute keys and their common values for one signal.
+async fn attributes(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let signal = pairs
+        .iter()
+        .find(|(k, _)| k == "signal")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let base = match signal.as_str() {
+        "logs" => LOG_PARAMS,
+        "traces" | "spans" => SPAN_PARAMS,
+        "metrics" => POINT_PARAMS,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "signal is required: logs, traces or metrics",
+            );
+        }
+    };
+    let p = match parse(pairs, &with(base, &["signal", "limit"])) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let top = p.limit.unwrap_or(5);
+    let (records, own, resource) = match signal.as_str() {
+        "logs" => {
+            let items = app.store.logs(|l| p.log(l));
+            (
+                items.len(),
+                query::attribute_summary(items.iter().map(|l| &l.attributes), top),
+                query::attribute_summary(items.iter().map(|l| &l.resource.attributes), top),
+            )
+        }
+        "metrics" => {
+            let items = app.store.points(|m| p.point(m));
+            (
+                items.len(),
+                query::attribute_summary(items.iter().map(|m| &m.attributes), top),
+                query::attribute_summary(items.iter().map(|m| &m.resource.attributes), top),
+            )
+        }
+        _ => {
+            let items = app.store.spans(|s| p.span(s));
+            (
+                items.len(),
+                query::attribute_summary(items.iter().map(|s| &s.attributes), top),
+                query::attribute_summary(items.iter().map(|s| &s.resource.attributes), top),
+            )
+        }
+    };
+    Json(json!({ "records": records, "attributes": own, "resource": resource })).into_response()
+}
+
+/// Exceptions grouped by type and message.
+async fn exceptions(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let p = match parse(pairs, &["service", "since", "until", "limit"]) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let mut items = query::exceptions(
+        &app.store.spans(|s| p.span(s)),
+        &app.store.logs(|l| p.log(l)),
+    );
+    let total = items.len();
+    items.truncate(p.limit.unwrap_or(DEFAULT_LIMIT));
+    Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
+}
+
 /// What is new since a sequence number.
 async fn diff(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let p = match parse(pairs, &["after_seq", "service", "limit"]) {
@@ -407,6 +474,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/operations", get(operations))
         .route("/api/graph", get(graph))
         .route("/api/diff", get(diff))
+        .route("/api/attributes", get(attributes))
+        .route("/api/exceptions", get(exceptions))
         .route("/api/metrics", get(metrics))
         .route("/api/metrics/values", get(metric_values))
         .route("/api/series", get(series))

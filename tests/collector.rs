@@ -2102,6 +2102,113 @@ async fn overview_judges_a_trace_whole_when_filtered_by_service() {
 }
 
 #[tokio::test]
+async fn attributes_lists_keys_with_their_common_values() {
+    let r = start().await;
+    let records = vec![
+        log(9, "a", vec![kv("db", "orders"), kv("region", "eu")]),
+        log(9, "b", vec![kv("db", "orders")]),
+        log(9, "c", vec![kv("db", "users")]),
+    ];
+    post(&r, "/v1/logs", logs("api", records).encode_to_vec()).await;
+
+    let a = api(&r, "/api/attributes?signal=logs").await;
+    assert_eq!(a["records"], 3);
+    let db = &a["attributes"][0];
+    assert_eq!(db["key"], "db");
+    assert_eq!(db["count"], 3);
+    assert_eq!(db["distinct"], 2);
+    assert_eq!(db["values"][0], json!({ "value": "orders", "count": 2 }));
+    assert_eq!(a["attributes"][1]["key"], "region");
+    let resource: Vec<&str> = a["resource"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(resource, ["deployment", "service.name"]);
+
+    // Filters narrow what is summarised; limit is values per key.
+    let eu = api(&r, "/api/attributes?signal=logs&attr=region&limit=1").await;
+    assert_eq!(eu["records"], 1);
+    assert_eq!(eu["attributes"][0]["values"].as_array().unwrap().len(), 1);
+
+    let none = client()
+        .get(format!("http://{}/api/attributes", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(none.status(), 400);
+}
+
+#[tokio::test]
+async fn exceptions_are_grouped_by_type_and_message() {
+    use opentelemetry_proto::tonic::trace::v1::span::Event;
+    let r = start().await;
+    let failing = |id: u8, message: &str, stack: &str| Span {
+        trace_id: vec![id; 16],
+        span_id: vec![id; 8],
+        name: "GET /orders".to_owned(),
+        start_time_unix_nano: 1_000_000_000 + u64::from(id),
+        end_time_unix_nano: 2_000_000_000,
+        events: vec![Event {
+            name: "exception".to_owned(),
+            time_unix_nano: 1_500_000_000 + u64::from(id),
+            attributes: vec![
+                kv("exception.type", "TimeoutError"),
+                kv("exception.message", message),
+                kv("exception.stacktrace", stack),
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let stack: String = (0..40).map(|i| format!("  at frame{i}\n")).collect();
+    let req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource("api"),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![
+                    failing(1, "query 17 timed out after 5000ms", &stack),
+                    failing(2, "query 99 timed out after 5001ms", &stack),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    post(&r, "/v1/traces", req.encode_to_vec()).await;
+    // An exception reported through a log record.
+    let from_log = log(
+        17,
+        "unhandled",
+        vec![
+            kv("exception.type", "KeyError"),
+            kv("exception.message", "no such key"),
+        ],
+    );
+    post(&r, "/v1/logs", logs("api", vec![from_log]).encode_to_vec()).await;
+
+    let e = api(&r, "/api/exceptions").await;
+    assert_eq!(e["total"], 2);
+    let top = &e["items"][0];
+    assert_eq!(top["type"], "TimeoutError");
+    assert_eq!(top["count"], 2);
+    assert_eq!(top["pattern"], "query <n> timed out after <n>ms");
+    // The example is the latest one, with the top of its stack.
+    assert_eq!(top["example"]["message"], "query 99 timed out after 5001ms");
+    assert_eq!(top["example"]["trace_id"], "02".repeat(16));
+    assert_eq!(top["example"]["span"], "GET /orders");
+    let shown = top["example"]["stacktrace"].as_str().unwrap();
+    assert_eq!(shown.lines().count(), 12);
+    let other = &e["items"][1];
+    assert_eq!(other["type"], "KeyError");
+    assert!(other["example"]["span"].is_null());
+    assert!(other["example"]["trace_id"].is_null());
+
+    assert_eq!(api(&r, "/api/exceptions?service=nobody").await["total"], 0);
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

@@ -1289,6 +1289,156 @@ pub fn value_line(v: &Json) -> String {
     line
 }
 
+/// Distinct values remembered per attribute key. New values past this
+/// are not counted, and the key is marked `distinct_capped`.
+const MAX_VALUES_PER_KEY: usize = 1000;
+
+/// Which attribute keys a set of records carries, most frequent first,
+/// each with how many records have it and its most common values.
+pub fn attribute_summary<'a>(sets: impl Iterator<Item = &'a Attrs>, top: usize) -> Vec<Json> {
+    #[derive(Default)]
+    struct Key {
+        count: usize,
+        values: HashMap<String, usize>,
+        capped: bool,
+    }
+    let mut keys: BTreeMap<&str, Key> = BTreeMap::new();
+    for set in sets {
+        for (k, v) in set {
+            let key = keys.entry(k).or_default();
+            key.count += 1;
+            let text = v.as_text();
+            if let Some(n) = key.values.get_mut(&text) {
+                *n += 1;
+            } else if key.values.len() < MAX_VALUES_PER_KEY {
+                key.values.insert(text, 1);
+            } else {
+                key.capped = true;
+            }
+        }
+    }
+    let mut out: Vec<(usize, Json)> = keys
+        .into_iter()
+        .map(|(name, key)| {
+            let mut values: Vec<(String, usize)> = key.values.into_iter().collect();
+            let distinct = values.len();
+            // Most common first, then by value so the order is stable.
+            values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            values.truncate(top);
+            let j = json!({
+                "key": name,
+                "count": key.count,
+                "distinct": distinct,
+                "distinct_capped": key.capped,
+                "values": values
+                    .into_iter()
+                    .map(|(value, count)| json!({ "value": value, "count": count }))
+                    .collect::<Vec<_>>(),
+            });
+            (key.count, j)
+        })
+        .collect();
+    out.sort_by_key(|k| std::cmp::Reverse(k.0));
+    out.into_iter().map(|(_, j)| j).collect()
+}
+
+/// Exceptions recorded as `exception` span events or as log records
+/// with an `exception.type` attribute, grouped by service, type and
+/// masked message, most frequent first.
+pub fn exceptions(spans: &[Arc<SpanEntry>], logs: &[Arc<LogEntry>]) -> Vec<Json> {
+    struct Group {
+        count: usize,
+        first_ns: u64,
+        last_ns: u64,
+        message: String,
+        trace_id: String,
+        span: Option<String>,
+        stacktrace: Option<String>,
+    }
+    let mut groups: BTreeMap<(String, String, String), Group> = BTreeMap::new();
+    let mut add = |service: &str, attrs: &Attrs, at: u64, trace_id: &str, span: Option<&str>| {
+        let text = |k: &str| attr_get(attrs, k).map(Value::as_text).unwrap_or_default();
+        let (kind, message) = (text("exception.type"), text("exception.message"));
+        let key = (service.to_owned(), kind, mask(&message));
+        let g = groups.entry(key).or_insert(Group {
+            count: 0,
+            first_ns: at,
+            last_ns: at,
+            message: String::new(),
+            trace_id: String::new(),
+            span: None,
+            stacktrace: None,
+        });
+        g.count += 1;
+        g.first_ns = g.first_ns.min(at);
+        if at >= g.last_ns || g.count == 1 {
+            // The example is the latest occurrence.
+            g.last_ns = at;
+            g.message = message;
+            g.trace_id = trace_id.to_owned();
+            g.span = span.map(str::to_owned);
+            let trace = text("exception.stacktrace");
+            if !trace.is_empty() {
+                g.stacktrace = Some(trace);
+            }
+        }
+    };
+    for s in spans {
+        for e in s.events.iter().filter(|e| e.name == "exception") {
+            let at = if e.time_ns != 0 {
+                e.time_ns
+            } else {
+                s.start_ns
+            };
+            add(
+                &s.resource.service,
+                &e.attributes,
+                at,
+                &s.trace_id,
+                Some(&s.name),
+            );
+        }
+    }
+    for l in logs {
+        if attr_get(&l.attributes, "exception.type").is_some() {
+            add(
+                &l.resource.service,
+                &l.attributes,
+                l.effective_time(),
+                &l.trace_id,
+                None,
+            );
+        }
+    }
+    let mut out: Vec<(usize, u64, Json)> = groups
+        .into_iter()
+        .map(|((service, kind, pattern), g)| {
+            // Stack traces run long; the top frames say where.
+            let stack = g.stacktrace.map(|t| {
+                let lines: Vec<&str> = t.lines().take(12).collect();
+                lines.join("\n")
+            });
+            let j = json!({
+                "service": service,
+                "type": kind,
+                "pattern": pattern,
+                "count": g.count,
+                "first": time_json(g.first_ns),
+                "last": time_json(g.last_ns),
+                "example": {
+                    "message": g.message,
+                    "trace_id": id_json(&g.trace_id),
+                    "span": g.span,
+                    "stacktrace": stack,
+                },
+            });
+            (g.count, g.last_ns, j)
+        })
+        .collect();
+    out.sort_by_key(|g| std::cmp::Reverse((g.0, g.1)));
+    out.into_iter().map(|(_, _, j)| j).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

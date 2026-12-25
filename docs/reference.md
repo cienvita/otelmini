@@ -81,6 +81,8 @@ take is a 400, so a misspelled filter cannot match everything.
 | `/api/traces/{trace_id}` | The summary of one trace, its spans as a tree and as a flat list, and its logs |
 | `/api/operations` | Per service, span name and kind: count, errors, error rate and duration quantiles |
 | `/api/diff` | What is new since a sequence number |
+| `/api/exceptions` | Exceptions grouped by service, type and message |
+| `/api/attributes` | Attribute keys of one signal with their common values |
 | `/api/graph` | Which service calls which, with call and error counts |
 | `/api/metrics` | Metric names per service, with kind, unit and series count |
 | `/api/metrics/values` | The latest value of every series, flat |
@@ -191,6 +193,20 @@ It returns the `records` counted since, then what was not there before:
 id each, `new_metrics`, `new_services`, and `quiet_services`, which sent
 before and have not since. It takes `service` and a `limit` per list
 (default 20), and returns `last_seq` for the next comparison.
+
+`/api/exceptions` collects `exception` span events and log records with
+an `exception.type` attribute, and groups them by service, type and
+message with the varying parts masked. Each group has its `count`,
+`first` and `last` time, and the latest occurrence as `example`: the
+message, a trace id, the span it happened in, and the first 12 lines of
+the stack trace. It takes `service`, `since`, `until` and `limit`.
+
+`/api/attributes?signal=logs` (or `traces`, `metrics`) answers which
+attributes there are to filter on. It takes the filters of that signal
+and returns, for record attributes and for resource attributes, each
+key with the number of records carrying it, how many `distinct` values
+it has, and its most common `values` (`limit` of them, default 5).
+Distinct values are tracked up to 1000 per key.
 
 `/api/metrics/values` takes the metric filters and returns one entry per
 series with its latest `value`, or `count`, `sum` and `quantiles` for a
