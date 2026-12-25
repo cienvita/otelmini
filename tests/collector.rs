@@ -187,6 +187,10 @@ async fn http_protobuf_logs_can_be_filtered() {
     )
     .await;
     assert_eq!(waited["matched"], true);
+    // The wait hands back what it waited for.
+    assert_eq!(waited["returned"], 3);
+    assert_eq!(waited["items"][2]["body"], "db Timeout after 5s");
+    assert_eq!(waited["last_seq"], cursor + 3);
 
     let bad = client()
         .get(format!("http://{}/api/logs?servce=api", r.api))
@@ -1238,6 +1242,34 @@ async fn trace_is_returned_as_a_tree_with_self_time() {
     assert_eq!(tree[1]["orphan"], true);
     assert_eq!(tree[2]["children"][0]["name"], "span 7");
     assert_eq!(t["spans"].as_array().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn wait_for_metrics_returns_named_points_and_a_timeout_returns_what_matched() {
+    let r = start().await;
+    post(
+        &r,
+        "/v1/metrics",
+        metrics("api", all_five_kinds(1, 1_000)).encode_to_vec(),
+    )
+    .await;
+    let got = api(&r, "/api/wait?signal=metrics&name=requests&timeout=1s").await;
+    assert_eq!(got["matched"], true);
+    assert_eq!(got["items"][0]["name"], "requests");
+    assert_eq!(got["items"][0]["service"], "api");
+
+    let resp = client()
+        .get(format!(
+            "http://{}/api/wait?signal=metrics&count=99&limit=2&timeout=100ms",
+            r.api
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 408);
+    let body: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["matched"], false);
+    assert_eq!(body["returned"], 2);
 }
 
 #[tokio::test]

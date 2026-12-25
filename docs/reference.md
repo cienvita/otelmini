@@ -150,6 +150,11 @@ Returns 200 as soon as `count` stored records match, or 408 after
 `metrics` (counts data points), and the filters are those of the matching
 query endpoint. `curl -f` turns the 408 into a non-zero exit.
 
+Both answers carry `matched`, `count` and `wanted`, and the matching
+records in `items` with `total`, `returned` and `last_seq`, paged by
+`limit` and `after_seq` as the query endpoint would. A wait for metrics
+returns data points with their metric name, kind and attributes.
+
 ### Reset
 
     POST /api/reset

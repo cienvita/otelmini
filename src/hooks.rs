@@ -2,7 +2,7 @@
 //! records to arrive.
 
 use crate::App;
-use crate::api::{LOG_PARAMS, POINT_PARAMS, Pairs, SPAN_PARAMS, error, parse, with};
+use crate::api::{LOG_PARAMS, POINT_PARAMS, Pairs, SPAN_PARAMS, error, page, parse, with};
 use crate::fault::FaultSpec;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -60,7 +60,8 @@ async fn reset(State(app): State<Arc<App>>) -> Json<Value> {
 }
 
 /// Returns once `count` records matching the filters are stored, or 408
-/// when `timeout` passes first.
+/// when `timeout` passes first. Either way the answer carries the records
+/// that matched, as the query endpoint of that signal would page them.
 async fn wait(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let signal = pairs
         .iter()
@@ -78,7 +79,7 @@ async fn wait(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
             );
         }
     };
-    let p = match parse(pairs, &with(base, &["signal", "count", "timeout"])) {
+    let p = match parse(pairs, &with(base, &["signal", "count", "timeout", "limit"])) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -96,12 +97,31 @@ async fn wait(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
             _ => app.store.count_spans(|s| p.span(s)),
         };
         let body = |matched: bool| {
-            Json(json!({
-                "matched": matched,
-                "count": have,
-                "wanted": want,
-                "elapsed_ms": started.elapsed().as_millis() as u64,
-            }))
+            let mut out = match signal.as_str() {
+                "logs" => page(
+                    &app.store.logs(|l| p.log(l)),
+                    &p,
+                    |l| l.seq,
+                    |l| l.to_json(),
+                ),
+                "metrics" => page(
+                    &app.store.points(|m| p.point(m)),
+                    &p,
+                    |m| m.seq,
+                    |m| m.to_flat_json(),
+                ),
+                _ => page(
+                    &app.store.spans(|s| p.span(s)),
+                    &p,
+                    |s| s.seq,
+                    |s| s.to_json(),
+                ),
+            };
+            out["matched"] = json!(matched);
+            out["count"] = json!(have);
+            out["wanted"] = json!(want);
+            out["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
+            Json(out)
         };
         if have >= want {
             return body(true).into_response();

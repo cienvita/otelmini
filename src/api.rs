@@ -64,12 +64,12 @@ pub fn parse(pairs: Vec<(String, String)>, allowed: &[&str]) -> Result<Params, R
 /// One page of `items`, oldest first. Without `after_seq` it is the most
 /// recent `limit`. With it, it is the oldest `limit` after the cursor, so
 /// a reader that passes `last_seq` back as `after_seq` misses nothing.
-fn page<T>(
+pub fn page<T>(
     items: &[Arc<T>],
     p: &Params,
     seq: impl Fn(&T) -> u64,
     to_json: impl Fn(&T) -> Value,
-) -> Response {
+) -> Value {
     let total = items.len();
     let limit = p.limit.unwrap_or(DEFAULT_LIMIT).min(total);
     let shown = if p.after_seq.is_some() {
@@ -80,9 +80,10 @@ fn page<T>(
     // An empty page hands the cursor back unchanged.
     let last_seq = shown.last().map(|i| seq(i)).or(p.after_seq);
     let items: Vec<Value> = shown.iter().map(|i| to_json(i)).collect();
-    Json(json!({ "total": total, "returned": items.len(), "last_seq": last_seq, "items": items }))
-        .into_response()
+    json!({ "total": total, "returned": items.len(), "last_seq": last_seq, "items": items })
 }
+
+pub const DEFAULT_QUANTILES: &[f64] = &[0.5, 0.95, 0.99];
 
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
@@ -109,7 +110,7 @@ async fn logs(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
         Err(r) => return r,
     };
     let items = app.store.logs(|l| p.log(l));
-    page(&items, &p, |l| l.seq, |l| l.to_json())
+    Json(page(&items, &p, |l| l.seq, |l| l.to_json())).into_response()
 }
 
 async fn spans(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
@@ -118,7 +119,7 @@ async fn spans(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
         Err(r) => return r,
     };
     let items = app.store.spans(|s| p.span(s));
-    page(&items, &p, |s| s.seq, |s| s.to_json())
+    Json(page(&items, &p, |s| s.seq, |s| s.to_json())).into_response()
 }
 
 /// Traces that have at least one span matching the filters, newest first.
@@ -208,7 +209,7 @@ async fn series(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
         Err(r) => return r,
     };
     let quantiles = if p.quantiles.is_empty() {
-        vec![0.5, 0.95, 0.99]
+        DEFAULT_QUANTILES.to_vec()
     } else {
         p.quantiles.clone()
     };
