@@ -112,8 +112,9 @@ async fn run(
     let mut changed = faults.subscribe();
     let mut conns = JoinSet::new();
     loop {
-        ready.store(!faults.refusing(), Ordering::Relaxed);
-        if faults.refusing() {
+        let refusing = faults.refusing();
+        ready.store(!refusing, Ordering::Relaxed);
+        if refusing {
             drop(listener);
             conns.shutdown().await;
             while faults.refusing() {
@@ -132,6 +133,8 @@ async fn run(
         tokio::select! {
             _ = stopped(&mut stop) => {
                 drop(listener);
+                // Not accepting from here on, though requests drain.
+                ready.store(false, Ordering::Relaxed);
                 while conns.join_next().await.is_some() {}
                 return Ok(());
             }
