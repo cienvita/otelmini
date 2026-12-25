@@ -68,6 +68,7 @@ take is a 400, so a misspelled filter cannot match everything.
 
 | Endpoint | Returns |
 | --- | --- |
+| `/api/overview` | Per service counts, then the most recent error logs and error traces |
 | `/api/logs` | Log records |
 | `/api/spans` | Spans |
 | `/api/traces` | One summary per trace, newest first: root, services, span count, duration, status |
@@ -104,6 +105,12 @@ only what arrived since, without a reset. `/api/wait` takes it too. With
 with each `last_seq` reads everything in order; `total` larger than
 `returned` means there is more. An empty page returns the cursor it was
 given.
+
+`/api/overview` is meant as the first call: for each service it gives
+log, span, trace and metric counts with how many are errors, then the
+newest error logs and error traces (`limit` of each, default 5), the
+rejected request and record counts, and the fault mode. It takes
+`service`, `since` and `until`.
 
 `/api/traces` lists a trace when any of its spans matches the filters.
 `status` there applies to the whole trace, which is `error` if any span

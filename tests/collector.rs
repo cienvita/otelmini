@@ -1124,6 +1124,64 @@ async fn records_older_than_max_age_are_dropped() {
 }
 
 #[tokio::test]
+async fn overview_counts_per_service_and_lists_recent_errors() {
+    let r = start().await;
+    post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    post(
+        &r,
+        "/v1/logs",
+        logs("worker", vec![log(9, "idle", vec![])]).encode_to_vec(),
+    )
+    .await;
+    let span = |id: u8, code: i32| Span {
+        trace_id: vec![id; 16],
+        span_id: vec![id; 8],
+        name: "work".to_owned(),
+        status: Some(opentelemetry_proto::tonic::trace::v1::Status {
+            code,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource("api"),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![span(1, 0), span(2, 2)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    post(&r, "/v1/traces", req.encode_to_vec()).await;
+    post(
+        &r,
+        "/v1/metrics",
+        metrics("api", all_five_kinds(1, 1_000)).encode_to_vec(),
+    )
+    .await;
+
+    let o = api(&r, "/api/overview").await;
+    let services = o["services"].as_array().unwrap();
+    assert_eq!(services.len(), 2);
+    let a = &services[0];
+    assert_eq!(a["service"], "api");
+    assert_eq!(a["logs"], json!({ "total": 3, "warnings": 1, "errors": 1 }));
+    assert_eq!(a["spans"], json!({ "total": 2, "errors": 1 }));
+    assert_eq!(a["traces"], json!({ "total": 2, "errors": 1 }));
+    assert_eq!(a["metrics"]["names"], 5);
+    assert_eq!(services[1]["logs"]["total"], 1);
+    assert_eq!(o["recent_error_logs"][0]["body"], "db Timeout after 5s");
+    assert_eq!(o["recent_error_traces"].as_array().unwrap().len(), 1);
+    assert_eq!(o["rejected"]["logs"]["requests"], 0);
+    assert_eq!(o["fault"]["mode"], "none");
+
+    let w = api(&r, "/api/overview?service=worker").await;
+    assert_eq!(w["services"].as_array().unwrap().len(), 1);
+    assert!(w["recent_error_logs"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

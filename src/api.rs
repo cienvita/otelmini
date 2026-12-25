@@ -163,6 +163,35 @@ async fn trace(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response 
     Json(out).into_response()
 }
 
+/// Counts per service and the most recent errors, for a first look.
+async fn overview(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let p = match parse(pairs, &["service", "since", "until", "limit"]) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let logs = app.store.logs(|l| p.log(l));
+    let spans = app.store.spans(|s| p.span(s));
+    let points = app.store.points(|m| p.point(m));
+    let mut out = query::overview(&logs, &spans, &points, p.limit.unwrap_or(5));
+    let stats = app.store.stats();
+    let mut rejected = serde_json::Map::new();
+    if let Some(signals) = stats["signals"].as_object() {
+        for (signal, s) in signals {
+            rejected.insert(
+                signal.clone(),
+                json!({
+                    "requests": s["total"]["rejected_requests"],
+                    "records": s["total"]["records_rejected"],
+                }),
+            );
+        }
+    }
+    out["rejected"] = Value::Object(rejected);
+    out["fault"] = app.faults.current();
+    out["last_seq"] = stats["last_seq"].clone();
+    Json(out).into_response()
+}
+
 async fn metrics(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let p = match parse(pairs, POINT_PARAMS) {
         Ok(p) => p,
@@ -192,6 +221,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(health))
         .route("/readyz", get(health))
         .route("/api/stats", get(stats))
+        .route("/api/overview", get(overview))
         .route("/api/services", get(services))
         .route("/api/logs", get(logs))
         .route("/api/spans", get(spans))

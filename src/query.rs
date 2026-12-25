@@ -309,6 +309,97 @@ pub fn trace_summaries(spans: &[Arc<SpanEntry>]) -> Vec<Json> {
     out.into_iter().map(|(_, j)| j).collect()
 }
 
+/// A first look at what is stored: counts per service, then the most
+/// recent error logs and error traces, newest first.
+pub fn overview(
+    logs: &[Arc<LogEntry>],
+    spans: &[Arc<SpanEntry>],
+    points: &[Arc<MetricPoint>],
+    recent: usize,
+) -> Json {
+    #[derive(Default)]
+    struct Svc<'a> {
+        last_ns: u64,
+        logs: usize,
+        log_warnings: usize,
+        log_errors: usize,
+        spans: usize,
+        span_errors: usize,
+        traces: BTreeSet<&'a str>,
+        error_traces: BTreeSet<&'a str>,
+        metrics: BTreeSet<&'a str>,
+        points: usize,
+    }
+    let mut by_service: BTreeMap<&str, Svc> = BTreeMap::new();
+    for l in logs {
+        let s = by_service.entry(&l.resource.service).or_default();
+        s.last_ns = s.last_ns.max(l.received_ns);
+        s.logs += 1;
+        match l.effective_severity() {
+            17.. => s.log_errors += 1,
+            13..=16 => s.log_warnings += 1,
+            _ => {}
+        }
+    }
+    for sp in spans {
+        let s = by_service.entry(&sp.resource.service).or_default();
+        s.last_ns = s.last_ns.max(sp.received_ns);
+        s.spans += 1;
+        s.traces.insert(&sp.trace_id);
+        if sp.status == SpanStatus::Error {
+            s.span_errors += 1;
+            s.error_traces.insert(&sp.trace_id);
+        }
+    }
+    for p in points {
+        let s = by_service.entry(&p.resource.service).or_default();
+        s.last_ns = s.last_ns.max(p.received_ns);
+        s.points += 1;
+        s.metrics.insert(&p.name);
+    }
+    let services: Vec<Json> = by_service
+        .into_iter()
+        .map(|(name, s)| {
+            json!({
+                "service": name,
+                "last_seen": time_json(s.last_ns),
+                "logs": { "total": s.logs, "warnings": s.log_warnings, "errors": s.log_errors },
+                "spans": { "total": s.spans, "errors": s.span_errors },
+                "traces": { "total": s.traces.len(), "errors": s.error_traces.len() },
+                "metrics": { "names": s.metrics.len(), "points": s.points },
+            })
+        })
+        .collect();
+    let error_logs: Vec<Json> = logs
+        .iter()
+        .rev()
+        .filter(|l| l.effective_severity() >= 17)
+        .take(recent)
+        .map(|l| {
+            let full = l.to_json();
+            json!({
+                "seq": full["seq"],
+                "time": full["time"],
+                "service": full["service"],
+                "severity_text": full["severity_text"],
+                "body": full["body"],
+                "attributes": full["attributes"],
+                "trace_id": full["trace_id"],
+            })
+        })
+        .collect();
+    let error_traces: Vec<Json> = trace_summaries(spans)
+        .into_iter()
+        .filter(|t| t["status"] == "error")
+        .take(recent)
+        .collect();
+    json!({
+        "services": services,
+        "recent_error_logs": error_logs,
+        "recent_error_traces": error_traces,
+    })
+}
+
 /// What tells one series of a metric from another: the resource, the
 /// scope and the point attributes.
 type SeriesKey<'a> = (&'a str, &'a str, &'a str, &'a str);
