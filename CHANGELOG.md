@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Fixed
+
+* `/api/overview` returns a `last_seq` that covers exactly what it
+  summarises, so it is safe as a cursor for `/api/diff`.
+* A service fault no longer applies to an HTTP body a few bytes over
+  the size limit, or to metrics that have no data points.
+
 ## 0.2.0 - 2026-12-25
 
 Added

@@ -420,11 +420,18 @@ async fn overview(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response 
         Ok(p) => p,
         Err(r) => return r,
     };
-    let logs = app.store.logs(|l| p.log(l));
-    let spans = app.store.spans(|s| p.span(s));
-    let points = app.store.points(|m| p.point(m));
+    // One snapshot, so `last_seq` is a cursor for exactly what is
+    // summarised here.
+    let (mut logs, all_spans, mut points, seq) = app.store.snapshot();
+    logs.retain(|l| p.log(l));
+    points.retain(|m| p.point(m));
+    let spans: Vec<_> = all_spans.iter().filter(|s| p.span(s)).cloned().collect();
     let ids: std::collections::HashSet<&str> = spans.iter().map(|s| s.trace_id.as_str()).collect();
-    let whole = app.store.spans(|s| ids.contains(s.trace_id.as_str()));
+    let whole: Vec<_> = all_spans
+        .iter()
+        .filter(|s| ids.contains(s.trace_id.as_str()))
+        .cloned()
+        .collect();
     let mut out = query::overview(&logs, &spans, &points, &whole, p.limit.unwrap_or(5));
     let stats = app.store.stats();
     let mut rejected = serde_json::Map::new();
@@ -441,7 +448,7 @@ async fn overview(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response 
     }
     out["rejected"] = Value::Object(rejected);
     out["fault"] = app.faults.current();
-    out["last_seq"] = stats["last_seq"].clone();
+    out["last_seq"] = json!(seq);
     if p.text {
         return text(query::overview_text(&out));
     }

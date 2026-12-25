@@ -2501,6 +2501,35 @@ async fn a_service_fault_leaves_other_requests_as_they_were() {
     );
     assert_eq!(api(&r, "/api/fault").await["remaining"], 1);
 
+    // A metric with no data points stores nothing for api either.
+    let hollow = metric(
+        "hollow",
+        pm::metric::Data::Gauge(pm::Gauge {
+            data_points: vec![],
+        }),
+    );
+    let sent = post(
+        &r,
+        "/v1/metrics",
+        metrics("api", vec![hollow]).encode_to_vec(),
+    )
+    .await;
+    assert_eq!(sent.status(), 200);
+    assert_eq!(api(&r, "/api/fault").await["remaining"], 1);
+
+    // Just over the limit: 413 for api as for anyone, not the fault.
+    let padded = logs("api", vec![log(9, &"x".repeat(1024), vec![])]).encode_to_vec();
+    assert!(padded.len() > 1024 && padded.len() < 1200);
+    let over = client()
+        .post(format!("http://{}/v1/logs", r.http))
+        .header("content-type", "application/x-protobuf")
+        .body(padded[..1027].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over.status(), 413);
+    assert_eq!(api(&r, "/api/fault").await["remaining"], 1);
+
     let one = logs("api", vec![log(9, "hello", vec![])]).encode_to_vec();
     assert_eq!(post(&r, "/v1/logs", one.clone()).await.status(), 503);
     assert_eq!(post(&r, "/v1/logs", one).await.status(), 200);

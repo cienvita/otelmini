@@ -212,8 +212,13 @@ impl Faults {
 
     /// The fault to apply to one request, using up one of `times`.
     /// `signal` is None for a path that is not an OTLP export.
-    fn take(&self, signal: Option<Signal>) -> Fault {
+    /// `checked` is the service the request was found to carry records
+    /// of; a fault replaced while the body was read may be for another.
+    fn take(&self, signal: Option<Signal>, checked: Option<&str>) -> Fault {
         let a = self.tx.borrow().clone();
+        if a.spec.service.as_deref() != checked {
+            return Fault::None;
+        }
         if a.spec.signal.is_some() && a.spec.signal != signal {
             return Fault::None;
         }
@@ -261,8 +266,48 @@ struct SenderResource {
 /// each, and only their number matters here.
 #[derive(Clone, PartialEq, Message)]
 struct SenderScope {
-    #[prost(message, repeated, tag = "2")]
-    records: Vec<Unread>,
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    records: Vec<Vec<u8>>,
+}
+
+impl SenderScope {
+    /// Whether the scope has anything that would be stored. For metrics
+    /// that is data points, and a metric can come without any.
+    fn has_records(&self, metrics: bool) -> bool {
+        if !metrics {
+            return !self.records.is_empty();
+        }
+        self.records.iter().any(|m| {
+            MetricPoints::decode(m.as_slice()).is_ok_and(|m| {
+                [m.gauge, m.sum, m.histogram, m.exponential, m.summary]
+                    .iter()
+                    .flatten()
+                    .any(|data| !data.points.is_empty())
+            })
+        })
+    }
+}
+
+/// A Metric, down to whether its data has points. The five kinds are
+/// one oneof, and each keeps its points in field 1.
+#[derive(Clone, PartialEq, Message)]
+struct MetricPoints {
+    #[prost(message, optional, tag = "5")]
+    gauge: Option<PointList>,
+    #[prost(message, optional, tag = "7")]
+    sum: Option<PointList>,
+    #[prost(message, optional, tag = "9")]
+    histogram: Option<PointList>,
+    #[prost(message, optional, tag = "10")]
+    exponential: Option<PointList>,
+    #[prost(message, optional, tag = "11")]
+    summary: Option<PointList>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PointList {
+    #[prost(message, repeated, tag = "1")]
+    points: Vec<Unread>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -286,7 +331,9 @@ fn names_service(
     body: &[u8],
     json: bool,
     service: &str,
+    signal: Option<Signal>,
 ) -> bool {
+    let metrics = signal == Some(Signal::Metrics);
     let max = l.limits.max_decompressed_bytes;
     let plain = if l.grpc {
         // One length-prefixed message: a compressed flag and four
@@ -324,11 +371,23 @@ fn names_service(
             ]
             .iter()
             .any(|(scopes, records)| {
-                r[*scopes]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|s| s[*records].as_array().is_some_and(|v| !v.is_empty()))
+                let list = |v: &Json| v.as_array().cloned().unwrap_or_default();
+                list(&r[*scopes])
+                    .iter()
+                    .flat_map(|s| list(&s[*records]))
+                    .any(|record| {
+                        // A metric counts by its data points.
+                        *records != "metrics"
+                            || [
+                                "gauge",
+                                "sum",
+                                "histogram",
+                                "exponentialHistogram",
+                                "summary",
+                            ]
+                            .iter()
+                            .any(|kind| !list(&record[*kind]["dataPoints"]).is_empty())
+                    })
             });
             has_records
                 && r["resource"]["attributes"].as_array().is_some_and(|attrs| {
@@ -350,7 +409,7 @@ fn names_service(
     sender
         .resources
         .iter()
-        .filter(|r| r.scopes.iter().any(|s| !s.records.is_empty()))
+        .filter(|r| r.scopes.iter().any(|s| s.has_records(metrics)))
         .filter_map(|r| r.resource.as_ref())
         .flat_map(|r| &r.attributes)
         .any(|a| {
@@ -377,10 +436,12 @@ pub async fn inject(State(l): State<FaultLayer>, req: Request, next: Next) -> Re
     // A fault for one service has to read the body to see whose it is.
     let signal = Signal::from_path(req.uri().path());
     let mut req = req;
-    if let Some(service) = l.faults.scoped(signal) {
+    let service = l.faults.scoped(signal);
+    if let Some(service) = &service {
         use futures_util::StreamExt;
         let (parts, body) = req.into_parts();
-        let limit = l.limits.max_body_bytes + 5;
+        // A gRPC body has five bytes of framing before the message.
+        let limit = l.limits.max_body_bytes + if l.grpc { 5 } else { 0 };
         let mut stream = body.into_data_stream();
         let mut chunks = Vec::new();
         let (mut size, mut whole) = (0usize, true);
@@ -405,13 +466,13 @@ pub async fn inject(State(l): State<FaultLayer>, req: Request, next: Next) -> Re
         for chunk in chunks.into_iter().flatten() {
             bytes.extend_from_slice(&chunk);
         }
-        let named = names_service(&l, &parts, &bytes, json, &service);
+        let named = names_service(&l, &parts, &bytes, json, service, signal);
         req = Request::from_parts(parts, Body::from(bytes));
         if !named {
             return next.run(req).await;
         }
     }
-    match l.faults.take(signal) {
+    match l.faults.take(signal, service.as_deref()) {
         Fault::None | Fault::Refuse => next.run(req).await,
         Fault::Hang => {
             // The accept loop drops every connection when the mode changes,

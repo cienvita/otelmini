@@ -225,10 +225,11 @@ Distinct values are tracked up to 1000 per key.
 `/api/metrics/values` takes the metric filters and returns one entry per
 series with its latest `value`, or `count`, `sum` and `quantiles` for a
 histogram, and `per_second` where the series has a rate. Series that
-differ only by `service.instance.id` carry it as `instance`. As text it
-is one line per series:
+have a `service.instance.id` carry it as `instance`, and a named
+instrumentation scope as `scope`. As text it is one line per series,
+with `instance=` and `scope=` after the attributes where there are any:
 
-    api http.server.duration{route=/orders} count=120 sum=5400 p50=40 p95=110 p99=180 ms (2.000/s)
+    api http.server.duration{route=/orders} scope=http count=120 sum=5400 p50=40 p95=110 p99=180 ms (2.000/s)
 
 `/api/graph` takes `since` and `until`. An edge is drawn where a span's
 parent belongs to another service, with the number of `calls`, how many
@@ -334,7 +335,8 @@ Add `"service": "api"` to apply a fault to requests that carry records
 of that `service.name`, and leave other senders alone. The request body
 is read to find out, so `hang` and `close` then act after the body has
 arrived. A body over the size limit is not looked into and is refused
-as usual, and a resource with no records does not count as a sender.
+as usual, and a resource with no records, or with metrics that have no
+data points, does not count as a sender.
 
 None of the four applies to `refuse`, which closes the port.
 
