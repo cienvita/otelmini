@@ -245,6 +245,24 @@ records in `items` with `total`, `returned` and `last_seq`, paged by
 `limit` and `after_seq` as the query endpoint would. A wait for metrics
 returns data points with their metric name, kind and attributes.
 
+### Expect
+
+    GET /api/expect?signal=logs&service=api&severity=error&max=0
+
+One assertion per call: 200 when it holds, 417 when it does not, so
+`curl -f` fails a script. `signal` and the filters are as for wait.
+
+| Parameter | Holds when |
+| --- | --- |
+| `min`, `max` | the number of matching records is within the bounds |
+| `value_min`, `value_max` | metrics: the latest value of every matching series is within the bounds |
+
+With no bound given it expects at least one match. The answer has
+`pass`, `count`, the `failures` in words, and up to `limit` (default 5)
+of the matching records in `items`, which for `max=0` are the ones that
+should not be there. Value bounds apply to sums and gauges; a histogram
+has no single value and fails them.
+
 ### Reset
 
     POST /api/reset

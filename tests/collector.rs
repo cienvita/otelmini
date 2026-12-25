@@ -1911,6 +1911,75 @@ async fn diff_reports_what_is_new_since_a_cursor() {
 }
 
 #[tokio::test]
+async fn expect_passes_or_fails_with_reasons() {
+    let r = start().await;
+    post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;
+    post(
+        &r,
+        "/v1/metrics",
+        metrics("api", all_five_kinds(10, 1_000)).encode_to_vec(),
+    )
+    .await;
+    let expect = |query: &'static str| {
+        let r = &r;
+        async move {
+            let resp = client()
+                .get(format!("http://{}/api/expect?{query}", r.api))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+            (status, body)
+        }
+    };
+
+    // With no bound, something must match.
+    assert_eq!(expect("signal=logs&service=api").await.0, 200);
+    assert_eq!(expect("signal=logs&service=nobody").await.0, 417);
+    // Exactly three logs, and no log above error.
+    assert_eq!(expect("signal=logs&min=3&max=3").await.0, 200);
+    assert_eq!(expect("signal=logs&severity=fatal&max=0").await.0, 200);
+
+    let (status, body) = expect("signal=logs&severity=error&max=0").await;
+    assert_eq!(status, 417);
+    assert_eq!(body["pass"], false);
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["failures"][0], "1 matched, expected at most 0");
+    // The offending record comes with the failure.
+    assert_eq!(body["items"][0]["body"], "db Timeout after 5s");
+
+    // Metric values: the counter is at 10 for one route and 1 for the
+    // other, and every matching series has to be within the bounds.
+    assert_eq!(
+        expect("signal=metrics&name=requests&attr=route%3D/a&value_min=10")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        expect("signal=metrics&name=requests&value_min=1&value_max=10")
+            .await
+            .0,
+        200
+    );
+    let (status, body) = expect("signal=metrics&name=requests&value_min=10").await;
+    assert_eq!(status, 417);
+    assert_eq!(body["failures"].as_array().unwrap().len(), 1);
+    assert_eq!(body["failures"][0], r#"api requests{"route":"/b"} is 1"#);
+    // A histogram has no single value.
+    assert_eq!(
+        expect("signal=metrics&name=latency&value_min=1").await.0,
+        417
+    );
+    // No such metric: the count check fails.
+    assert_eq!(expect("signal=metrics&name=nope&value_min=1").await.0, 417);
+
+    assert_eq!(expect("signal=logs&value_min=1").await.0, 400);
+    assert_eq!(expect("min=1").await.0, 400);
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

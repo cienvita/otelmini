@@ -20,7 +20,10 @@ Added
 * `/api/operations`: span statistics per service and span name.
 * `/api/logs/patterns`: logs grouped by message pattern.
 * `/api/graph`: which service calls which.
-* `format=text` for logs and for one trace.
+* `format=text` for logs, one trace and metric values.
+* `/api/metrics/values`: the latest value of every series.
+* `/api/diff`: what is new since a sequence number.
+* `/api/expect`: one assertion per call, 417 when it fails.
 
 Changed
 

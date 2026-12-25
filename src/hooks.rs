@@ -133,6 +133,98 @@ async fn wait(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     }
 }
 
+/// One assertion: the number of records matching the filters is within
+/// `min..=max`, and for metrics the latest value of every matching
+/// series is within `value_min..=value_max`. 200 when it holds, 417
+/// with the reasons when it does not.
+async fn expect(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let signal = pairs
+        .iter()
+        .find(|(k, _)| k == "signal")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let base = match signal.as_str() {
+        "logs" => LOG_PARAMS,
+        "traces" | "spans" => SPAN_PARAMS,
+        "metrics" => POINT_PARAMS,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "signal is required: logs, traces or metrics",
+            );
+        }
+    };
+    let extra = ["signal", "min", "max", "value_min", "value_max", "limit"];
+    let p = match parse(pairs, &with(base, &extra)) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let on_values = p.value_min.is_some() || p.value_max.is_some();
+    if on_values && signal != "metrics" {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "value_min and value_max apply to signal=metrics",
+        );
+    }
+    // With no bound given, the expectation is that something matches.
+    let min = p.min.unwrap_or(usize::from(p.max.is_none()));
+    let p = crate::query::Params {
+        limit: Some(p.limit.unwrap_or(5)),
+        ..p
+    };
+    let points = app.store.points(|m| p.point(m));
+    let mut out = match signal.as_str() {
+        "logs" => page(
+            &app.store.logs(|l| p.log(l)),
+            &p,
+            |l| l.seq,
+            |l| l.to_json(),
+        ),
+        "metrics" => page(&points, &p, |m| m.seq, |m| m.to_flat_json()),
+        _ => page(
+            &app.store.spans(|s| p.span(s)),
+            &p,
+            |s| s.seq,
+            |s| s.to_json(),
+        ),
+    };
+    let count = out["total"].as_u64().unwrap_or(0) as usize;
+    let mut failures = Vec::new();
+    if count < min {
+        failures.push(format!("{count} matched, expected at least {min}"));
+    }
+    if let Some(max) = p.max.filter(|max| count > *max) {
+        failures.push(format!("{count} matched, expected at most {max}"));
+    }
+    if on_values {
+        for v in crate::query::metric_values(&points, &[]) {
+            let name = format!(
+                "{} {}{}",
+                v["service"].as_str().unwrap_or(""),
+                v["name"].as_str().unwrap_or(""),
+                v["attributes"]
+            );
+            let Some(value) = v["value"].as_f64() else {
+                failures.push(format!("{name} has no single value to compare"));
+                continue;
+            };
+            if p.value_min.is_some_and(|m| value < m) || p.value_max.is_some_and(|m| value > m) {
+                failures.push(format!("{name} is {value}"));
+            }
+        }
+    }
+    let pass = failures.is_empty();
+    out["pass"] = json!(pass);
+    out["count"] = json!(count);
+    out["failures"] = json!(failures);
+    let status = if pass {
+        StatusCode::OK
+    } else {
+        StatusCode::EXPECTATION_FAILED
+    };
+    (status, Json(out)).into_response()
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route(
@@ -144,5 +236,6 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/api/reset", post(reset))
         .route("/api/wait", get(wait))
+        .route("/api/expect", get(expect))
         .with_state(app)
 }

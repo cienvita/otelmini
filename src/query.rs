@@ -35,6 +35,10 @@ pub struct Params {
     pub sort: Option<String>,
     /// `format=text` asks for plain lines where an endpoint has them.
     pub text: bool,
+    pub min: Option<usize>,
+    pub max: Option<usize>,
+    pub value_min: Option<f64>,
+    pub value_max: Option<f64>,
 }
 
 /// One `attr` or `resource` condition.
@@ -211,6 +215,10 @@ impl Params {
                 "min_duration" => p.min_duration = Some(duration(&v)?),
                 "max_duration" => p.max_duration = Some(duration(&v)?),
                 "sort" => p.sort = Some(v),
+                "min" => p.min = Some(number(&k, &v)?),
+                "max" => p.max = Some(number(&k, &v)?),
+                "value_min" => p.value_min = Some(number(&k, &v)?),
+                "value_max" => p.value_max = Some(number(&k, &v)?),
                 "format" => match v.as_str() {
                     "text" => p.text = true,
                     "json" => p.text = false,

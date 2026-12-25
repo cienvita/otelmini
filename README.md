@@ -59,6 +59,7 @@ Add `--jsonl-dir <dir>` to also get `logs.jsonl`, `spans.jsonl`,
 ## Test hooks
 
     curl -f 'localhost:4319/api/wait?signal=logs&service=api&count=3&timeout=10s'
+    curl -f 'localhost:4319/api/expect?signal=logs&severity=error&max=0'
     curl -X POST localhost:4319/api/reset
     curl -X PUT localhost:4319/api/fault -d '{"mode":"status","status":503,"times":2}'
     curl -X DELETE localhost:4319/api/fault
