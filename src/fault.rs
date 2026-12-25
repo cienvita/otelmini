@@ -166,9 +166,26 @@ impl Faults {
         self.generation.subscribe()
     }
 
-    /// The service the current fault is limited to, if any.
-    fn service(&self) -> Option<String> {
-        self.tx.borrow().spec.service.clone()
+    /// The service the current fault is limited to, if it has one and
+    /// could still apply to a request of `signal`. None once its count
+    /// is used up, so later requests are not read for nothing.
+    fn scoped(&self, signal: Option<Signal>) -> Option<String> {
+        let a = self.tx.borrow().clone();
+        let service = a.spec.service.clone()?;
+        if a.spec.signal.is_some() && a.spec.signal != signal {
+            return None;
+        }
+        if a.spec.times.is_some() {
+            let counter = if a.spec.per_signal {
+                signal? as usize
+            } else {
+                0
+            };
+            if a.remaining[counter].load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+        }
+        Some(service)
     }
 
     pub fn refusing(&self) -> bool {
@@ -236,7 +253,20 @@ struct Sender {
 struct SenderResource {
     #[prost(message, optional, tag = "1")]
     resource: Option<opentelemetry_proto::tonic::resource::v1::Resource>,
+    #[prost(message, repeated, tag = "2")]
+    scopes: Vec<SenderScope>,
 }
+
+/// ScopeLogs, ScopeSpans or ScopeMetrics: the records are field 2 in
+/// each, and only their number matters here.
+#[derive(Clone, PartialEq, Message)]
+struct SenderScope {
+    #[prost(message, repeated, tag = "2")]
+    records: Vec<Unread>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Unread {}
 
 fn gunzip(data: &[u8], max: usize) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -286,11 +316,26 @@ fn names_service(
             return false;
         };
         let named = |r: &Json| {
-            r["resource"]["attributes"].as_array().is_some_and(|attrs| {
-                attrs
-                    .iter()
-                    .any(|a| a["key"] == "service.name" && a["value"]["stringValue"] == service)
-            })
+            // A resource with no records sends nothing for the service.
+            let has_records = [
+                ("scopeLogs", "logRecords"),
+                ("scopeSpans", "spans"),
+                ("scopeMetrics", "metrics"),
+            ]
+            .iter()
+            .any(|(scopes, records)| {
+                r[*scopes]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s[*records].as_array().is_some_and(|v| !v.is_empty()))
+            });
+            has_records
+                && r["resource"]["attributes"].as_array().is_some_and(|attrs| {
+                    attrs
+                        .iter()
+                        .any(|a| a["key"] == "service.name" && a["value"]["stringValue"] == service)
+                })
         };
         return ["resourceLogs", "resourceMetrics", "resourceSpans"]
             .iter()
@@ -305,6 +350,7 @@ fn names_service(
     sender
         .resources
         .iter()
+        .filter(|r| r.scopes.iter().any(|s| !s.records.is_empty()))
         .filter_map(|r| r.resource.as_ref())
         .flat_map(|r| &r.attributes)
         .any(|a| {
@@ -329,25 +375,43 @@ pub async fn inject(State(l): State<FaultLayer>, req: Request, next: Next) -> Re
                 .starts_with("application/json")
         });
     // A fault for one service has to read the body to see whose it is.
+    let signal = Signal::from_path(req.uri().path());
     let mut req = req;
-    if let Some(service) = l.faults.service() {
+    if let Some(service) = l.faults.scoped(signal) {
+        use futures_util::StreamExt;
         let (parts, body) = req.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, l.limits.max_body_bytes + 5).await else {
-            let message = "request body is over the size limit";
-            if l.grpc {
-                let st = tonic::Status::resource_exhausted(message);
-                let (parts, body) = st.into_http::<tonic::body::Body>().into_parts();
-                return Response::from_parts(parts, Body::new(body));
+        let limit = l.limits.max_body_bytes + 5;
+        let mut stream = body.into_data_stream();
+        let mut chunks = Vec::new();
+        let (mut size, mut whole) = (0usize, true);
+        while let Some(chunk) = stream.next().await {
+            whole = chunk.is_ok();
+            size += chunk.as_ref().map_or(0, Bytes::len);
+            chunks.push(chunk);
+            if !whole || size > limit {
+                whole = false;
+                break;
             }
-            return (StatusCode::PAYLOAD_TOO_LARGE, message).into_response();
-        };
+        }
+        if !whole {
+            // Too large or broken off: hand it on as it came, so the
+            // handler refuses it and counts it the usual way.
+            let rest = futures_util::stream::iter(chunks).chain(stream);
+            return next
+                .run(Request::from_parts(parts, Body::from_stream(rest)))
+                .await;
+        }
+        let mut bytes = Vec::with_capacity(size);
+        for chunk in chunks.into_iter().flatten() {
+            bytes.extend_from_slice(&chunk);
+        }
         let named = names_service(&l, &parts, &bytes, json, &service);
         req = Request::from_parts(parts, Body::from(bytes));
         if !named {
             return next.run(req).await;
         }
     }
-    match l.faults.take(Signal::from_path(req.uri().path())) {
+    match l.faults.take(signal) {
         Fault::None | Fault::Refuse => next.run(req).await,
         Fault::Hang => {
             // The accept loop drops every connection when the mode changes,
