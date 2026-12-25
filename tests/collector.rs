@@ -2209,6 +2209,87 @@ async fn exceptions_are_grouped_by_type_and_message() {
 }
 
 #[tokio::test]
+async fn a_fault_can_be_limited_to_one_service() {
+    let r = start().await;
+    set_fault(
+        &r,
+        json!({ "mode": "status", "status": 503, "service": "api", "times": 4 }),
+    )
+    .await;
+    let one = |service: &str| logs(service, vec![log(9, "hello", vec![])]);
+
+    // Another service is stored and does not use up the count.
+    assert_eq!(
+        post(&r, "/v1/logs", one("web").encode_to_vec())
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(api(&r, "/api/fault").await["remaining"], 4);
+
+    // api is refused however it sends: protobuf, gzip, JSON, gRPC.
+    assert_eq!(
+        post(&r, "/v1/logs", one("api").encode_to_vec())
+            .await
+            .status(),
+        503
+    );
+    let gz = client()
+        .post(format!("http://{}/v1/logs", r.http))
+        .header("content-type", "application/x-protobuf")
+        .header("content-encoding", "gzip")
+        .body(gzip(&one("api").encode_to_vec()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz.status(), 503);
+    let body = json!({ "resourceLogs": [{
+        "resource": { "attributes": [
+            { "key": "service.name", "value": { "stringValue": "api" } }
+        ] },
+        "scopeLogs": [{ "logRecords": [{ "body": { "stringValue": "hello" } }] }]
+    }] });
+    let as_json = client()
+        .post(format!("http://{}/v1/logs", r.http))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(as_json.status(), 503);
+    let mut grpc = LogsServiceClient::connect(format!("http://{}", r.grpc))
+        .await
+        .unwrap();
+    grpc.export(one("web")).await.expect("web gets through");
+    let refused = grpc.export(one("api")).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+
+    // Four refusals used up; api gets through now.
+    assert_eq!(
+        post(&r, "/v1/logs", one("api").encode_to_vec())
+            .await
+            .status(),
+        200
+    );
+    let stored = api(&r, "/api/logs").await;
+    let services: Vec<&str> = stored["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["resource"]["service.name"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(stored["total"], 3, "{services:?}");
+
+    let bad = client()
+        .put(format!("http://{}/api/fault", r.api))
+        .body(json!({ "mode": "refuse", "service": "api" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+}
+
+#[tokio::test]
 async fn wait_caps_an_absurd_timeout() {
     let r = start().await;
     post(&r, "/v1/logs", sample_logs().encode_to_vec()).await;

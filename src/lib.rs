@@ -153,6 +153,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
             FaultLayer {
                 faults: app.faults.clone(),
                 grpc,
+                limits: app.limits,
             },
             fault::inject,
         ))

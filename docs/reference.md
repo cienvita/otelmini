@@ -315,7 +315,12 @@ signal on its own: `{"mode":"status","status":503,"times":1,
 "per_signal":true}` refuses the first request of every signal, in
 whatever order they arrive. `GET /api/fault` shows what is `remaining`.
 
-None of the three applies to `refuse`, which closes the port.
+Add `"service": "api"` to apply a fault to requests that carry records
+of that `service.name`, and leave other senders alone. The request body
+is read to find out, so `hang` and `close` then act after the body has
+arrived.
+
+None of the four applies to `refuse`, which closes the port.
 
 Over gRPC, `status` becomes RESOURCE_EXHAUSTED for 429 and UNAVAILABLE
 otherwise, with a `RetryInfo` detail when `retry_after_s` is set.

@@ -64,6 +64,9 @@ pub struct FaultSpec {
     /// the fault that many times whatever order the requests come in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub per_signal: bool,
+    /// Apply to requests carrying records of this `service.name` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 impl FaultSpec {
@@ -73,6 +76,7 @@ impl FaultSpec {
             times: None,
             signal: None,
             per_signal: false,
+            service: None,
         }
     }
 }
@@ -127,12 +131,19 @@ impl Faults {
             return Err("times must be at least 1".to_owned());
         }
         if spec.fault == Fault::Refuse
-            && (spec.times.is_some() || spec.signal.is_some() || spec.per_signal)
+            && (spec.times.is_some()
+                || spec.signal.is_some()
+                || spec.per_signal
+                || spec.service.is_some())
         {
             return Err(
-                "times, signal and per_signal do not apply to refuse, which closes the port"
+                "times, signal, per_signal and service do not apply to refuse, \
+                 which closes the port"
                     .to_owned(),
             );
+        }
+        if spec.service.as_deref() == Some("") {
+            return Err("service must not be empty".to_owned());
         }
         if spec.per_signal && spec.times.is_none() {
             return Err("per_signal needs times".to_owned());
@@ -153,6 +164,11 @@ impl Faults {
     /// Fires whenever the fault mode is set or cleared.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.generation.subscribe()
+    }
+
+    /// The service the current fault is limited to, if any.
+    fn service(&self) -> Option<String> {
+        self.tx.borrow().spec.service.clone()
     }
 
     pub fn refusing(&self) -> bool {
@@ -205,6 +221,99 @@ pub struct FaultLayer {
     pub faults: Arc<Faults>,
     /// gRPC carries its status in headers and trailers, not the HTTP status.
     pub grpc: bool,
+    pub limits: crate::Limits,
+}
+
+/// The part of an export request that says who sent it. All three
+/// request types have this shape, and prost skips the other fields.
+#[derive(Clone, PartialEq, Message)]
+struct Sender {
+    #[prost(message, repeated, tag = "1")]
+    resources: Vec<SenderResource>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct SenderResource {
+    #[prost(message, optional, tag = "1")]
+    resource: Option<opentelemetry_proto::tonic::resource::v1::Resource>,
+}
+
+fn gunzip(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(data)
+        .take(max as u64)
+        .read_to_end(&mut out)
+        .ok()?;
+    Some(out)
+}
+
+/// Whether an export request body has records of `service`. A body that
+/// cannot be read says no, and is left for the handler to refuse.
+fn names_service(
+    l: &FaultLayer,
+    req: &axum::http::request::Parts,
+    body: &[u8],
+    json: bool,
+    service: &str,
+) -> bool {
+    let max = l.limits.max_decompressed_bytes;
+    let plain = if l.grpc {
+        // One length-prefixed message: a compressed flag and four
+        // bytes of length.
+        match body {
+            [0, _, _, _, _, rest @ ..] => Some(rest.to_vec()),
+            [1, _, _, _, _, rest @ ..] => gunzip(rest, max),
+            _ => None,
+        }
+    } else {
+        let gzipped = req
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        if gzipped {
+            gunzip(body, max)
+        } else {
+            Some(body.to_vec())
+        }
+    };
+    let Some(plain) = plain else {
+        return false;
+    };
+    if json && !l.grpc {
+        let Ok(doc) = serde_json::from_slice::<Json>(&plain) else {
+            return false;
+        };
+        let named = |r: &Json| {
+            r["resource"]["attributes"].as_array().is_some_and(|attrs| {
+                attrs
+                    .iter()
+                    .any(|a| a["key"] == "service.name" && a["value"]["stringValue"] == service)
+            })
+        };
+        return ["resourceLogs", "resourceMetrics", "resourceSpans"]
+            .iter()
+            .filter_map(|k| doc[k].as_array())
+            .flatten()
+            .any(named);
+    }
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as V;
+    let Ok(sender) = Sender::decode(plain.as_slice()) else {
+        return false;
+    };
+    sender
+        .resources
+        .iter()
+        .filter_map(|r| r.resource.as_ref())
+        .flat_map(|r| &r.attributes)
+        .any(|a| {
+            a.key == "service.name"
+                && matches!(
+                    a.value.as_ref().and_then(|v| v.value.as_ref()),
+                    Some(V::StringValue(s)) if s == service
+                )
+        })
 }
 
 /// Request level faults. `refuse` is handled by the accept loop.
@@ -219,6 +328,25 @@ pub async fn inject(State(l): State<FaultLayer>, req: Request, next: Next) -> Re
                 .to_ascii_lowercase()
                 .starts_with("application/json")
         });
+    // A fault for one service has to read the body to see whose it is.
+    let mut req = req;
+    if let Some(service) = l.faults.service() {
+        let (parts, body) = req.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, l.limits.max_body_bytes + 5).await else {
+            let message = "request body is over the size limit";
+            if l.grpc {
+                let st = tonic::Status::resource_exhausted(message);
+                let (parts, body) = st.into_http::<tonic::body::Body>().into_parts();
+                return Response::from_parts(parts, Body::new(body));
+            }
+            return (StatusCode::PAYLOAD_TOO_LARGE, message).into_response();
+        };
+        let named = names_service(&l, &parts, &bytes, json, &service);
+        req = Request::from_parts(parts, Body::from(bytes));
+        if !named {
+            return next.run(req).await;
+        }
+    }
     match l.faults.take(Signal::from_path(req.uri().path())) {
         Fault::None | Fault::Refuse => next.run(req).await,
         Fault::Hang => {

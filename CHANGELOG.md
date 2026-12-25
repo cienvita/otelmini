@@ -26,6 +26,7 @@ Added
 * `/api/expect`: one assertion per call, 417 when it fails.
 * `/api/exceptions`: exceptions grouped by type and message.
 * `/api/attributes`: attribute keys with their common values.
+* Faults can be limited to one service with `service`.
 
 Changed
 
