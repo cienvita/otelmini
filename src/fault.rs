@@ -122,6 +122,9 @@ impl Faults {
             Fault::Redirect { status, .. } if !(300..=399).contains(status) => {
                 return Err(format!("status {status} is not a 3xx status"));
             }
+            Fault::Redirect { location, .. } if location.trim().is_empty() => {
+                return Err("location is required for a redirect".to_owned());
+            }
             Fault::Redirect { location, .. } if HeaderValue::from_str(location).is_err() => {
                 return Err("location is not a valid header value".to_owned());
             }

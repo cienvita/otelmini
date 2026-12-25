@@ -2406,13 +2406,19 @@ async fn a_fault_can_be_limited_to_one_service() {
         .collect();
     assert_eq!(stored["total"], 3, "{services:?}");
 
-    let bad = client()
-        .put(format!("http://{}/api/fault", r.api))
-        .body(json!({ "mode": "refuse", "service": "api" }).to_string())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad.status(), 400);
+    for bad in [
+        json!({ "mode": "refuse", "service": "api" }),
+        // A redirect to nowhere.
+        json!({ "mode": "redirect", "location": "" }),
+    ] {
+        let resp = client()
+            .put(format!("http://{}/api/fault", r.api))
+            .body(bad.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{bad}");
+    }
 }
 
 #[tokio::test]
