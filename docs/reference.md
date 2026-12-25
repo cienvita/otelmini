@@ -147,6 +147,9 @@ newest error logs and error traces (`limit` of each, default 5), the
 rejected request and record counts, and the fault mode. It takes
 `service`, `since` and `until`.
 
+`/api/overview`, `/api/diff` and `/api/exceptions` take `format=text`
+too, and return the same content as short lines.
+
 With `format=text`, `/api/logs` returns one line per record (time,
 severity, service, body, then attributes as `key=value`) and
 `/api/traces/{trace_id}` returns the tree as indented lines followed by

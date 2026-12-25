@@ -1922,6 +1922,52 @@ async fn diff_reports_what_is_new_since_a_cursor() {
     assert_eq!(d["quiet_services"], json!(["batch"]));
     assert!(d["last_seq"].as_u64().unwrap() > cursor);
 
+    let get_text = |path: String| {
+        let r = &r;
+        async move {
+            let resp = client()
+                .get(format!("http://{}{path}", r.api))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.headers()["content-type"], "text/plain; charset=utf-8");
+            resp.text().await.unwrap()
+        }
+    };
+    let lines = get_text(format!("/api/diff?after_seq={cursor}&format=text")).await;
+    assert!(
+        lines.starts_with(&format!(
+            "since seq {cursor}: logs 3 (1 errors), spans 3 (2 errors)"
+        )),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("\nnew log patterns (2):\n  ERROR x1 api payment <n> declined\n"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains(&format!("  api POST /pay x1 trace={}\n", "03".repeat(16))),
+        "{lines}"
+    );
+    assert!(lines.contains("\nnew services: mailer\n"), "{lines}");
+    assert!(lines.contains("\nquiet services: batch\n"), "{lines}");
+
+    let first_look = get_text("/api/overview?format=text".to_owned()).await;
+    assert!(
+        first_look.contains("api: logs 5 (2 errors, 0 warnings), spans 3 (3 errors), traces 3 (3 errors), metrics 5 ("),
+        "{first_look}"
+    );
+    assert!(
+        first_look.contains("\nrecent error logs:\n"),
+        "{first_look}"
+    );
+    assert!(first_look.contains("payment 31 declined"), "{first_look}");
+    assert!(
+        first_look.contains("\nrecent error traces:\n"),
+        "{first_look}"
+    );
+    assert!(!first_look.contains("fault:"), "{first_look}");
+
     let scoped = api(
         &r,
         &format!("/api/diff?after_seq={cursor}&service=mailer&limit=1"),
@@ -2206,6 +2252,31 @@ async fn exceptions_are_grouped_by_type_and_message() {
     assert!(other["example"]["trace_id"].is_null());
 
     assert_eq!(api(&r, "/api/exceptions?service=nobody").await["total"], 0);
+
+    let lines = client()
+        .get(format!("http://{}/api/exceptions?format=text", r.api))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let mut it = lines.lines();
+    assert_eq!(
+        it.next(),
+        Some("x2 api TimeoutError: query 99 timed out after 5001ms")
+    );
+    let second = it.next().unwrap();
+    assert!(second.starts_with("  last "), "{second}");
+    assert!(
+        second.ends_with(&format!(" in GET /orders trace={}", "02".repeat(16))),
+        "{second}"
+    );
+    assert_eq!(it.next(), Some("  |   at frame0"));
+    assert!(
+        lines.contains("\nx1 api KeyError: no such key\n"),
+        "{lines}"
+    );
 }
 
 #[tokio::test]

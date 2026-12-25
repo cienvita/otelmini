@@ -1439,6 +1439,185 @@ pub fn exceptions(spans: &[Arc<SpanEntry>], logs: &[Arc<LogEntry>]) -> Vec<Json>
     out.into_iter().map(|(_, _, j)| j).collect()
 }
 
+/// A JSON value as it reads in a line of text: strings without quotes,
+/// null as a dash.
+fn plain(v: &Json) -> String {
+    match v {
+        Json::String(s) => s.clone(),
+        Json::Null => "-".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// `/api/overview` as lines.
+pub fn overview_text(o: &Json) -> String {
+    let mut out = String::new();
+    let list = |v: &Json| v.as_array().cloned().unwrap_or_default();
+    for s in list(&o["services"]) {
+        out.push_str(&format!(
+            "{}: logs {} ({} errors, {} warnings), spans {} ({} errors), \
+             traces {} ({} errors), metrics {} ({} points), last seen {}\n",
+            plain(&s["service"]),
+            s["logs"]["total"],
+            s["logs"]["errors"],
+            s["logs"]["warnings"],
+            s["spans"]["total"],
+            s["spans"]["errors"],
+            s["traces"]["total"],
+            s["traces"]["errors"],
+            s["metrics"]["names"],
+            s["metrics"]["points"],
+            plain(&s["last_seen"]),
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("nothing stored\n");
+    }
+    let logs = list(&o["recent_error_logs"]);
+    if !logs.is_empty() {
+        out.push_str("\nrecent error logs:\n");
+    }
+    for l in logs {
+        out.push_str(&format!(
+            "  {} {} {} {}",
+            plain(&l["time"]),
+            plain(&l["service"]),
+            plain(&l["severity_text"]),
+            plain(&l["body"]),
+        ));
+        if let Some(id) = l["trace_id"].as_str() {
+            out.push_str(&format!(" trace={id}"));
+        }
+        out.push('\n');
+    }
+    let traces = list(&o["recent_error_traces"]);
+    if !traces.is_empty() {
+        out.push_str("\nrecent error traces:\n");
+    }
+    for t in traces {
+        out.push_str(&format!(
+            "  {} {} {}ms {} spans\n",
+            plain(&t["trace_id"]),
+            plain(&t["root_name"]),
+            t["duration_ms"],
+            t["span_count"],
+        ));
+    }
+    let rejected: Vec<String> = o["rejected"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, r)| r["requests"] != 0 || r["records"] != 0)
+        .map(|(signal, r)| {
+            format!(
+                "{signal} {} requests, {} records",
+                r["requests"], r["records"]
+            )
+        })
+        .collect();
+    if !rejected.is_empty() {
+        out.push_str(&format!("\nrejected: {}\n", rejected.join("; ")));
+    }
+    if o["fault"]["mode"] != "none" {
+        out.push_str(&format!("\nfault: {}\n", o["fault"]));
+    }
+    out.push_str(&format!("\nlast_seq {}\n", plain(&o["last_seq"])));
+    out
+}
+
+/// `/api/diff` as lines.
+pub fn diff_text(d: &Json) -> String {
+    let r = &d["records"];
+    let mut out = format!(
+        "since seq {}: logs {} ({} errors), spans {} ({} errors), metric points {}\n",
+        d["after_seq"],
+        r["logs"],
+        r["error_logs"],
+        r["spans"],
+        r["error_spans"],
+        r["metric_points"],
+    );
+    let mut section = |title: &str, v: &Json, line: &dyn Fn(&Json) -> String| {
+        let items = v["items"].as_array().cloned().unwrap_or_default();
+        if items.is_empty() {
+            return;
+        }
+        out.push_str(&format!("\n{title} ({}):\n", v["total"]));
+        for i in &items {
+            out.push_str(&format!("  {}\n", line(i)));
+        }
+    };
+    section("new log patterns", &d["new_log_patterns"], &|p| {
+        format!(
+            "{} x{} {} {}",
+            plain(&p["severity"]),
+            p["count"],
+            p["services"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(plain)
+                .collect::<Vec<_>>()
+                .join(","),
+            plain(&p["pattern"])
+        )
+    });
+    section(
+        "new failing operations",
+        &d["new_failing_operations"],
+        &|f| {
+            format!(
+                "{} {} x{} trace={}",
+                plain(&f["service"]),
+                plain(&f["name"]),
+                f["errors"],
+                plain(&f["trace_id"])
+            )
+        },
+    );
+    section("new metrics", &d["new_metrics"], &|m| {
+        format!("{} {}", plain(&m["service"]), plain(&m["name"]))
+    });
+    for (title, key) in [
+        ("new services", "new_services"),
+        ("quiet services", "quiet_services"),
+    ] {
+        let names: Vec<String> = d[key].as_array().into_iter().flatten().map(plain).collect();
+        if !names.is_empty() {
+            out.push_str(&format!("\n{title}: {}\n", names.join(", ")));
+        }
+    }
+    out.push_str(&format!("\nlast_seq {}\n", plain(&d["last_seq"])));
+    out
+}
+
+/// `/api/exceptions` groups as lines, each with the top of its stack.
+pub fn exceptions_text(items: &[Json]) -> String {
+    let mut out = String::new();
+    for e in items {
+        let ex = &e["example"];
+        out.push_str(&format!(
+            "x{} {} {}: {}\n  last {}",
+            e["count"],
+            plain(&e["service"]),
+            plain(&e["type"]),
+            plain(&ex["message"]),
+            plain(&e["last"]),
+        ));
+        if let Some(span) = ex["span"].as_str() {
+            out.push_str(&format!(" in {span}"));
+        }
+        if let Some(id) = ex["trace_id"].as_str() {
+            out.push_str(&format!(" trace={id}"));
+        }
+        out.push('\n');
+        for line in ex["stacktrace"].as_str().unwrap_or("").lines() {
+            out.push_str(&format!("  | {}\n", line.trim_end()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

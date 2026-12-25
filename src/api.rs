@@ -273,7 +273,7 @@ async fn attributes(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Respons
 
 /// Exceptions grouped by type and message.
 async fn exceptions(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
-    let p = match parse(pairs, &["service", "since", "until", "limit"]) {
+    let p = match parse(pairs, &["service", "since", "until", "limit", "format"]) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -283,12 +283,15 @@ async fn exceptions(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Respons
     );
     let total = items.len();
     items.truncate(p.limit.unwrap_or(DEFAULT_LIMIT));
+    if p.text {
+        return text(query::exceptions_text(&items));
+    }
     Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
 }
 
 /// What is new since a sequence number.
 async fn diff(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
-    let p = match parse(pairs, &["after_seq", "service", "limit"]) {
+    let p = match parse(pairs, &["after_seq", "service", "limit", "format"]) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -311,6 +314,9 @@ async fn diff(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
         p.limit.unwrap_or(20),
     );
     out["last_seq"] = app.store.stats()["last_seq"].clone();
+    if p.text {
+        return text(query::diff_text(&out));
+    }
     Json(out).into_response()
 }
 
@@ -387,7 +393,7 @@ async fn trace(
 
 /// Counts per service and the most recent errors, for a first look.
 async fn overview(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
-    let p = match parse(pairs, &["service", "since", "until", "limit"]) {
+    let p = match parse(pairs, &["service", "since", "until", "limit", "format"]) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -413,6 +419,9 @@ async fn overview(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response 
     out["rejected"] = Value::Object(rejected);
     out["fault"] = app.faults.current();
     out["last_seq"] = stats["last_seq"].clone();
+    if p.text {
+        return text(query::overview_text(&out));
+    }
     Json(out).into_response()
 }
 
