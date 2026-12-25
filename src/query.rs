@@ -30,6 +30,9 @@ pub struct Params {
     pub timeout: Option<Duration>,
     pub within: Option<Duration>,
     pub after_seq: Option<u64>,
+    pub min_duration: Option<Duration>,
+    pub max_duration: Option<Duration>,
+    pub sort: Option<String>,
 }
 
 /// One `attr` or `resource` condition.
@@ -203,6 +206,14 @@ impl Params {
                 "timeout" => p.timeout = Some(duration(&v)?),
                 "within" => p.within = Some(duration(&v)?),
                 "after_seq" => p.after_seq = Some(number(&k, &v)?),
+                "min_duration" => p.min_duration = Some(duration(&v)?),
+                "max_duration" => p.max_duration = Some(duration(&v)?),
+                "sort" => {
+                    if !["start", "duration"].contains(&v.as_str()) {
+                        return Err(format!("bad sort '{v}': expected start or duration"));
+                    }
+                    p.sort = Some(v)
+                }
                 other => return Err(format!("parameter '{other}' is not handled")),
             }
         }
@@ -239,8 +250,14 @@ impl Params {
             && self.name.as_ref().is_none_or(|n| *n == p.name)
     }
 
+    /// Whether a duration is inside `min_duration..=max_duration`.
+    pub fn duration_ok(&self, d: Duration) -> bool {
+        self.min_duration.is_none_or(|m| d >= m) && self.max_duration.is_none_or(|m| d <= m)
+    }
+
     pub fn span(&self, s: &SpanEntry) -> bool {
         self.base(s.seq, &s.resource, &s.attributes, s.start_ns)
+            && self.duration_ok(Duration::from_nanos(s.end_ns.saturating_sub(s.start_ns)))
             && self.name.as_ref().is_none_or(|n| *n == s.name)
             && self.trace_id.as_ref().is_none_or(|t| *t == s.trace_id)
             && self.span_id.as_ref().is_none_or(|i| *i == s.span_id)

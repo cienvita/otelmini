@@ -101,6 +101,8 @@ Filters, where they apply:
 | `trace_id`, `span_id` | Logs and spans |
 | `name` | Span name or metric name equals |
 | `kind`, `status` | Spans: `server`, `client`, ...; `unset`, `ok`, `error` |
+| `min_duration`, `max_duration` | Spans and traces: a duration such as `250ms` |
+| `sort` | Traces: `start` (default, newest first) or `duration` (slowest first) |
 | `quantile` | Series: comma separated, default `0.5,0.95,0.99` |
 | `points` | Series: recent points per series. Default 100, 0 for latest only |
 | `within` | Services: adds `active`, true if seen within this duration |
@@ -137,8 +139,10 @@ rejected request and record counts, and the fault mode. It takes
 `service`, `since` and `until`.
 
 `/api/traces` lists a trace when any of its spans matches the filters.
-`status` there applies to the whole trace, which is `error` if any span
-is.
+`status`, `min_duration` and `max_duration` there apply to the whole
+trace, which is `error` if any span is. The slowest traces of a service:
+
+    curl 'localhost:4319/api/traces?service=api&sort=duration&limit=5'
 
 A series is one metric name from one resource and scope with one
 attribute set, so two instances of a service that differ in a resource

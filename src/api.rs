@@ -38,6 +38,8 @@ pub const SPAN_PARAMS: &[&str] = &[
     "trace_id",
     "span_id",
     "after_seq",
+    "min_duration",
+    "max_duration",
 ];
 pub const POINT_PARAMS: &[&str] = &[
     "service",
@@ -140,14 +142,24 @@ async fn spans(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
 /// Traces that have at least one span matching the filters, newest first.
 /// The summary of each is built from all of its spans.
 async fn traces(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
-    let p = match parse(pairs, &with(SPAN_PARAMS, &["limit"])) {
+    let p = match parse(pairs, &with(SPAN_PARAMS, &["limit", "sort"])) {
         Ok(p) => p,
         Err(r) => return r,
     };
-    // Status is a property of the whole trace here, so it is applied to
-    // the summary and not to single spans.
+    // Status and duration are properties of the whole trace here, so
+    // they are applied to the summary and not to single spans.
     let status = p.status.clone();
-    let p = Params { status: None, ..p };
+    let whole = Params {
+        min_duration: p.min_duration,
+        max_duration: p.max_duration,
+        ..Params::default()
+    };
+    let p = Params {
+        status: None,
+        min_duration: None,
+        max_duration: None,
+        ..p
+    };
     let ids: std::collections::HashSet<String> = app
         .store
         .spans(|s| p.span(s))
@@ -158,6 +170,11 @@ async fn traces(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let mut items = query::trace_summaries(&all);
     if let Some(status) = status {
         items.retain(|t| t["status"] == status.as_str());
+    }
+    let duration_ms = |t: &Value| t["duration_ms"].as_f64().unwrap_or(0.0);
+    items.retain(|t| whole.duration_ok(std::time::Duration::from_secs_f64(duration_ms(t) / 1e3)));
+    if p.sort.as_deref() == Some("duration") {
+        items.sort_by(|a, b| duration_ms(b).total_cmp(&duration_ms(a)));
     }
     let total = items.len();
     items.truncate(p.limit.unwrap_or(DEFAULT_LIMIT));

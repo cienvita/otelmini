@@ -1296,6 +1296,15 @@ async fn trace_is_returned_as_a_tree_with_self_time() {
     assert_eq!(trace_logs[0]["body"], "inside the trace");
     assert_eq!(trace_logs[0]["span_id"], "02".repeat(8));
 
+    // Duration filters: on spans for spans, on the whole trace for traces.
+    assert_eq!(api(&r, "/api/spans?min_duration=35ms").await["total"], 2);
+    assert_eq!(
+        api(&r, "/api/spans?min_duration=5ms&max_duration=10ms").await["total"],
+        3
+    );
+    assert_eq!(api(&r, "/api/traces?min_duration=1s").await["total"], 0);
+    assert_eq!(api(&r, "/api/traces?min_duration=200ms").await["total"], 1);
+
     assert_eq!(tree[1]["orphan"], true);
     assert_eq!(tree[2]["children"][0]["name"], "span 7");
     assert_eq!(t["spans"].as_array().unwrap().len(), 7);
@@ -1490,6 +1499,53 @@ async fn shutdown_gives_up_on_a_request_that_never_ends() {
     assert!(!r.shutdown(Duration::from_millis(300)).await);
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(hung.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn traces_can_be_sorted_by_duration() {
+    let r = start().await;
+    let ms = 1_000_000u64;
+    let now = otelmini::model::now_ns();
+    let span = |id: u8, start: u64, len: u64| Span {
+        trace_id: vec![id; 16],
+        span_id: vec![id; 8],
+        name: format!("trace {id}"),
+        start_time_unix_nano: now + start * ms,
+        end_time_unix_nano: now + (start + len) * ms,
+        ..Default::default()
+    };
+    let req = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource("api"),
+            scope_spans: vec![ScopeSpans {
+                // Started in order 1, 2, 3; the middle one is slowest.
+                spans: vec![span(1, 0, 10), span(2, 100, 500), span(3, 200, 50)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    post(&r, "/v1/traces", req.encode_to_vec()).await;
+    let names = |v: Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["root_name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(api(&r, "/api/traces").await),
+        ["trace 3", "trace 2", "trace 1"]
+    );
+    assert_eq!(
+        names(api(&r, "/api/traces?sort=duration").await),
+        ["trace 2", "trace 3", "trace 1"]
+    );
+    assert_eq!(
+        names(api(&r, "/api/traces?sort=duration&limit=1&min_duration=20ms").await),
+        ["trace 2"]
+    );
 }
 
 #[tokio::test]
