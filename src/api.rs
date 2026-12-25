@@ -327,7 +327,9 @@ async fn overview(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response 
     let logs = app.store.logs(|l| p.log(l));
     let spans = app.store.spans(|s| p.span(s));
     let points = app.store.points(|m| p.point(m));
-    let mut out = query::overview(&logs, &spans, &points, p.limit.unwrap_or(5));
+    let ids: std::collections::HashSet<&str> = spans.iter().map(|s| s.trace_id.as_str()).collect();
+    let whole = app.store.spans(|s| ids.contains(s.trace_id.as_str()));
+    let mut out = query::overview(&logs, &spans, &points, &whole, p.limit.unwrap_or(5));
     let stats = app.store.stats();
     let mut rejected = serde_json::Map::new();
     if let Some(signals) = stats["signals"].as_object() {

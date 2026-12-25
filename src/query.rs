@@ -136,8 +136,9 @@ fn rfc3339(v: &str) -> Option<SystemTime> {
     let shift = Duration::from_secs(hours * 3600 + minutes * 60);
     let t = humantime::parse_rfc3339_weak(&format!("{local}Z")).ok()?;
     match offset[0] {
-        // A time east of UTC is that much earlier in UTC.
-        b'+' => t.checked_sub(shift),
+        // A time east of UTC is that much earlier in UTC. A `+` left
+        // unencoded in a URL arrives as a space.
+        b'+' | b' ' => t.checked_sub(shift),
         b'-' => t.checked_add(shift),
         _ => None,
     }
@@ -496,6 +497,9 @@ pub fn tree_text(tree: &Json) -> String {
         if node["orphan"] == true {
             out.push_str(" (parent not stored)");
         }
+        if let Some(parent) = node["continues"].as_str() {
+            out.push_str(&format!(" (continues under {parent})"));
+        }
         out.push('\n');
         if let Some(children) = node["children"].as_array() {
             stack.extend(children.iter().rev().map(|c| (c, depth + 1)));
@@ -522,7 +526,6 @@ const PEER_ATTRIBUTES: &[&str] = &[
 pub fn service_graph(spans: &[Arc<SpanEntry>]) -> Json {
     #[derive(Default)]
     struct Edge {
-        external: bool,
         errors: usize,
         ms: Vec<f64>,
     }
@@ -531,20 +534,25 @@ pub fn service_graph(spans: &[Arc<SpanEntry>]) -> Json {
         .map(|s| ((s.trace_id.as_str(), s.span_id.as_str()), &**s))
         .collect();
     let mut edges: BTreeMap<(String, String), Edge> = BTreeMap::new();
-    let mut add = |from: &str, to: String, external: bool, s: &SpanEntry| {
+    let mut add = |from: &str, to: String, s: &SpanEntry| {
         let e = edges.entry((from.to_owned(), to)).or_default();
-        e.external = external;
         e.errors += usize::from(s.status == SpanStatus::Error);
         e.ms.push(duration_ms(s.start_ns, s.end_ns));
     };
+    // Client spans that a stored server or consumer span answers,
+    // whichever service that span belongs to.
     let mut answered: std::collections::HashSet<(&str, &str)> = Default::default();
     for s in spans {
         let parent = (s.trace_id.as_str(), s.parent_span_id.as_str());
-        if let Some(p) = by_id.get(&parent)
-            && p.resource.service != s.resource.service
-        {
+        let Some(p) = by_id.get(&parent) else {
+            continue;
+        };
+        if matches!(s.kind, "server" | "consumer") {
             answered.insert(parent);
-            add(&p.resource.service, s.resource.service.clone(), false, s);
+        }
+        if p.resource.service != s.resource.service {
+            answered.insert(parent);
+            add(&p.resource.service, s.resource.service.clone(), s);
         }
     }
     for s in spans {
@@ -558,7 +566,7 @@ pub fn service_graph(spans: &[Arc<SpanEntry>]) -> Json {
             .find_map(|k| attr_get(&s.attributes, k))
             .map(Value::as_text);
         if let Some(peer) = peer.filter(|p| !p.is_empty()) {
-            add(&s.resource.service, peer, true, s);
+            add(&s.resource.service, peer, s);
         }
     }
     let services: BTreeSet<&str> = spans.iter().map(|s| s.resource.service.as_str()).collect();
@@ -569,7 +577,8 @@ pub fn service_graph(spans: &[Arc<SpanEntry>]) -> Json {
             json!({
                 "from": from,
                 "to": to,
-                "external": e.external,
+                // A target that sent no spans of its own.
+                "external": !services.contains(to.as_str()),
                 "calls": e.ms.len(),
                 "errors": e.errors,
                 "duration_ms": {
@@ -580,9 +589,8 @@ pub fn service_graph(spans: &[Arc<SpanEntry>]) -> Json {
         })
         .collect();
     let external: BTreeSet<&str> = edges
-        .iter()
-        .filter(|(_, e)| e.external)
-        .map(|((_, to), _)| to.as_str())
+        .keys()
+        .map(|(_, to)| to.as_str())
         .filter(|to| !services.contains(to))
         .collect();
     json!({ "services": services, "external": external, "edges": list })
@@ -592,25 +600,51 @@ pub fn service_graph(spans: &[Arc<SpanEntry>]) -> Json {
 /// replaced: numbers by `<n>`, UUIDs by `<uuid>` and other hex ids by
 /// `<hex>`.
 pub fn mask(body: &str) -> String {
-    static VARIABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    // A UUID, or a run of letters and digits with an optional decimal
+    // part. What kind of run it is gets decided below.
+    static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b|\b[0-9a-fA-F]{8,}\b|\d+(?:\.\d+)?",
+            r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b|[0-9A-Za-z]+(?:\.[0-9]+)?",
         )
         .expect("a valid pattern")
     });
-    VARIABLE
+    TOKEN
         .replace_all(body, |c: &regex::Captures| {
             let m = &c[0];
-            if m.len() == 36 && m.contains('-') {
-                "<uuid>".to_owned()
-            } else if m.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                "<n>".to_owned()
-            } else if m.bytes().any(|b| b.is_ascii_digit()) {
-                "<hex>".to_owned()
-            } else {
-                // A word that happens to be made of hex letters.
-                m.to_owned()
+            let digits = m.bytes().filter(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return m.to_owned();
             }
+            if m.len() == 36 && m.contains('-') {
+                return "<uuid>".to_owned();
+            }
+            if m.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                return "<n>".to_owned();
+            }
+            let hex = |t: &str| t.bytes().all(|b| b.is_ascii_hexdigit());
+            let prefixed = m
+                .strip_prefix("0x")
+                .or_else(|| m.strip_prefix("0X"))
+                .is_some_and(|rest| !rest.is_empty() && hex(rest));
+            // Short runs such as `b2` or `c4` are more often names.
+            if prefixed || (hex(m) && m.len() >= 6) {
+                return "<hex>".to_owned();
+            }
+            // A name with numbers in it, or a number with a unit: keep
+            // the letters and mask each number.
+            let mut out = String::with_capacity(m.len());
+            let mut in_number = false;
+            for ch in m.chars() {
+                let numeric = ch.is_ascii_digit() || (ch == '.' && in_number);
+                if numeric && !in_number {
+                    out.push_str("<n>");
+                }
+                if !numeric {
+                    out.push(ch);
+                }
+                in_number = numeric;
+            }
+            out
         })
         .into_owned()
 }
@@ -834,9 +868,15 @@ fn self_ns(start: u64, end: u64, mut children: Vec<(u64, u64)>) -> u64 {
     (end - start).saturating_sub(covered)
 }
 
+/// How deep `trace_tree` nests before it starts a new top level entry.
+/// Each level is two levels of JSON, an object and its `children`
+/// array, and common parsers stop at 128.
+pub const MAX_TREE_DEPTH: usize = 50;
+
 /// The spans of one trace nested under their parents, siblings ordered
 /// by start time. A span whose parent is not stored becomes a root and
-/// is marked `orphan`.
+/// is marked `orphan`. A span below `MAX_TREE_DEPTH` levels becomes a
+/// root too, with its parent's id in `continues`.
 pub fn trace_tree(spans: &[Arc<SpanEntry>]) -> Json {
     let origin = spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
     let mut order: Vec<usize> = (0..spans.len()).collect();
@@ -863,17 +903,31 @@ pub fn trace_tree(spans: &[Arc<SpanEntry>]) -> Json {
     let mut state = vec![NEW; spans.len()];
     let mut built: Vec<Option<Json>> = vec![None; spans.len()];
     let mut out = Vec::new();
+    // A span nested deeper than the limit starts a new top level entry,
+    // because JSON nested without bound cannot be written or parsed.
+    let mut cut = vec![false; spans.len()];
+    let mut starts: std::collections::VecDeque<usize> = roots.iter().copied().collect();
     // Spans left over after the roots are in a cycle; each cycle is
     // entered at its earliest span.
-    for &start in roots.iter().chain(&order) {
+    let mut leftover = order.iter().copied();
+    while let Some(start) = starts.pop_front().or_else(|| leftover.next()) {
         if state[start] != NEW {
             continue;
         }
-        let mut stack = vec![start];
-        while let Some(&i) = stack.last() {
+        let mut stack = vec![(start, 1usize)];
+        while let Some(&(i, depth)) = stack.last() {
             if state[i] == NEW {
                 state[i] = OPEN;
-                stack.extend(children[i].iter().rev().filter(|&&c| state[c] == NEW));
+                let unseen = children[i].iter().copied().filter(|&c| state[c] == NEW);
+                if depth == MAX_TREE_DEPTH {
+                    for c in unseen {
+                        cut[c] = true;
+                        starts.push_back(c);
+                    }
+                } else {
+                    let below: Vec<usize> = unseen.collect();
+                    stack.extend(below.into_iter().rev().map(|c| (c, depth + 1)));
+                }
                 continue;
             }
             stack.pop();
@@ -901,7 +955,9 @@ pub fn trace_tree(spans: &[Arc<SpanEntry>]) -> Json {
                 "duration_ms": duration_ms(s.start_ns, s.end_ns),
                 "self_ms": self_ns(s.start_ns, s.end_ns, intervals) as f64 / 1e6,
             });
-            if i == start && !s.parent_span_id.is_empty() {
+            if i == start && cut[i] {
+                node["continues"] = json!(s.parent_span_id);
+            } else if i == start && !s.parent_span_id.is_empty() {
                 node["orphan"] = json!(true);
             }
             node["children"] = kids.iter().filter_map(|&c| built[c].take()).collect();
@@ -914,10 +970,13 @@ pub fn trace_tree(spans: &[Arc<SpanEntry>]) -> Json {
 
 /// A first look at what is stored: counts per service, then the most
 /// recent error logs and error traces, newest first.
+/// `trace_spans` is every span of the traces `spans` belong to, so a
+/// trace is judged whole even when a filter selected part of it.
 pub fn overview(
     logs: &[Arc<LogEntry>],
     spans: &[Arc<SpanEntry>],
     points: &[Arc<MetricPoint>],
+    trace_spans: &[Arc<SpanEntry>],
     recent: usize,
 ) -> Json {
     #[derive(Default)]
@@ -933,6 +992,11 @@ pub fn overview(
         metrics: BTreeSet<&'a str>,
         points: usize,
     }
+    let failed: std::collections::HashSet<&str> = trace_spans
+        .iter()
+        .filter(|s| s.status == SpanStatus::Error)
+        .map(|s| s.trace_id.as_str())
+        .collect();
     let mut by_service: BTreeMap<&str, Svc> = BTreeMap::new();
     for l in logs {
         let s = by_service.entry(&l.resource.service).or_default();
@@ -951,6 +1015,9 @@ pub fn overview(
         s.traces.insert(&sp.trace_id);
         if sp.status == SpanStatus::Error {
             s.span_errors += 1;
+        }
+        // In error if any span of the trace is, in whichever service.
+        if failed.contains(sp.trace_id.as_str()) {
             s.error_traces.insert(&sp.trace_id);
         }
     }
@@ -991,7 +1058,7 @@ pub fn overview(
             })
         })
         .collect();
-    let error_traces: Vec<Json> = trace_summaries(spans)
+    let error_traces: Vec<Json> = trace_summaries(trace_spans)
         .into_iter()
         .filter(|t| t["status"] == "error")
         .take(recent)
@@ -1364,10 +1431,12 @@ mod tests {
         assert_eq!(time("2026-01-01T13:00:00+01:00").unwrap(), utc);
         assert_eq!(time("2026-01-01T06:30:00-05:30").unwrap(), utc);
         assert_eq!(time("2026-01-01T12:00:00.000+00:00").unwrap(), utc);
+        // What an unencoded `+` in a URL turns into.
+        assert_eq!(time("2026-01-01T13:00:00 01:00").unwrap(), utc);
         for bad in [
             "2026-01-01T12:00:00+1:00",
             "2026-01-01T12:00:00+25:00",
-            "2026-01-01T12:00:00 01:00",
+            "2026-01-01T12:00:00*01:00",
             "+01:00",
             "yesterday",
         ] {
@@ -1394,6 +1463,12 @@ mod tests {
         // Hex letters alone are a word, and short numbers inside words go.
         assert_eq!(mask("deadbeef cafe v2"), "deadbeef cafe v<n>");
         assert_eq!(mask("no variables here"), "no variables here");
+        assert_eq!(mask("at 0x1f and 0x2A"), "at <hex> and <hex>");
+        assert_eq!(mask("commit a1b2c3d pushed"), "commit <hex> pushed");
+        // The same pattern whatever the size of the number.
+        assert_eq!(mask("took 1234567.5ms"), "took <n>ms");
+        assert_eq!(mask("took 12345678.5ms"), "took <n>ms");
+        assert_eq!(mask("http2 to 10.0.0.12:8080"), "http<n> to <n>.<n>:<n>");
     }
 
     #[test]
