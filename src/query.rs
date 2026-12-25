@@ -104,20 +104,46 @@ fn duration(v: &str) -> Result<Duration, String> {
     humantime::parse_duration(v).map_err(|e| format!("bad duration '{v}': {e}"))
 }
 
+/// An RFC 3339 time with `Z` or a numeric offset such as `+01:00`.
+fn rfc3339(v: &str) -> Option<SystemTime> {
+    if let Ok(t) = humantime::parse_rfc3339_weak(v) {
+        return Some(t);
+    }
+    // humantime reads UTC only: read the local time as if it were UTC,
+    // then move it by the offset.
+    let at = v.len().checked_sub(6)?;
+    let (local, offset) = (v.get(..at)?, v.get(at..)?.as_bytes());
+    if offset[3] != b':' {
+        return None;
+    }
+    let digits = |i: usize| -> Option<u64> {
+        let (a, b) = (offset[i], offset[i + 1]);
+        (a.is_ascii_digit() && b.is_ascii_digit()).then(|| u64::from((a - b'0') * 10 + (b - b'0')))
+    };
+    let (hours, minutes) = (digits(1)?, digits(4)?);
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let shift = Duration::from_secs(hours * 3600 + minutes * 60);
+    let t = humantime::parse_rfc3339_weak(&format!("{local}Z")).ok()?;
+    match offset[0] {
+        // A time east of UTC is that much earlier in UTC.
+        b'+' => t.checked_sub(shift),
+        b'-' => t.checked_add(shift),
+        _ => None,
+    }
+}
+
 /// An RFC 3339 time, or a duration meaning that long ago.
 fn time(v: &str) -> Result<u64, String> {
     let t = if let Ok(d) = humantime::parse_duration(v) {
         SystemTime::now().checked_sub(d)
     } else {
-        humantime::parse_rfc3339_weak(v).ok()
+        rfc3339(v)
     };
     t.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
-        .ok_or_else(|| {
-            format!(
-                "bad time '{v}': expected RFC 3339 in UTC, ending in Z, or a duration such as 5m"
-            )
-        })
+        .ok_or_else(|| format!("bad time '{v}': expected RFC 3339 or a duration such as 5m"))
 }
 
 fn number<T: std::str::FromStr>(k: &str, v: &str) -> Result<T, String> {
@@ -852,6 +878,23 @@ mod tests {
         assert!(AttrFilter::parse("query=a=b").unwrap().matches(&set));
         assert!(AttrFilter::parse("db~=(").is_err());
         assert!(AttrFilter::parse("=x").is_err());
+    }
+
+    #[test]
+    fn times_take_an_offset() {
+        let utc = time("2026-01-01T12:00:00Z").unwrap();
+        assert_eq!(time("2026-01-01T13:00:00+01:00").unwrap(), utc);
+        assert_eq!(time("2026-01-01T06:30:00-05:30").unwrap(), utc);
+        assert_eq!(time("2026-01-01T12:00:00.000+00:00").unwrap(), utc);
+        for bad in [
+            "2026-01-01T12:00:00+1:00",
+            "2026-01-01T12:00:00+25:00",
+            "2026-01-01T12:00:00 01:00",
+            "+01:00",
+            "yesterday",
+        ] {
+            assert!(time(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
