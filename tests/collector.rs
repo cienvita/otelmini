@@ -1284,6 +1284,18 @@ async fn trace_is_returned_as_a_tree_with_self_time() {
     assert_eq!(kids[0]["children"][0]["name"], "span 3");
     assert_eq!(kids[1]["name"], "span 4");
 
+    // Logs emitted inside the trace come back with it.
+    let mut inside = log(17, "inside the trace", vec![]);
+    inside.trace_id = vec![9; 16];
+    inside.span_id = vec![2; 8];
+    let req = logs("api", vec![inside, log(9, "unrelated", vec![])]);
+    post(&r, "/v1/logs", req.encode_to_vec()).await;
+    let t = api(&r, &format!("/api/traces/{id}")).await;
+    let trace_logs = t["logs"].as_array().unwrap();
+    assert_eq!(trace_logs.len(), 1);
+    assert_eq!(trace_logs[0]["body"], "inside the trace");
+    assert_eq!(trace_logs[0]["span_id"], "02".repeat(8));
+
     assert_eq!(tree[1]["orphan"], true);
     assert_eq!(tree[2]["children"][0]["name"], "span 7");
     assert_eq!(t["spans"].as_array().unwrap().len(), 7);

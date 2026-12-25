@@ -177,6 +177,10 @@ async fn trace(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response 
         .unwrap_or_else(|| json!({}));
     out["tree"] = query::trace_tree(&spans);
     out["spans"] = spans.iter().map(|s| s.to_json()).collect();
+    // What was logged inside the trace, in time order.
+    let mut logs = app.store.logs(|l| l.trace_id == id);
+    logs.sort_by_key(|l| l.effective_time());
+    out["logs"] = logs.iter().map(|l| l.to_json()).collect();
     Json(out).into_response()
 }
 
