@@ -1,0 +1,40 @@
+# Changelog
+
+## Unreleased
+
+Added
+
+* `/api/overview`: counts per service and the most recent errors.
+* `/api/traces/{trace_id}` returns the spans as a tree with self time.
+* `/api/wait` returns the records it waited for.
+* `attr` and `resource` filters take `!=`, `^=`, `~=`, `key` and `!key`;
+  logs take `regex`.
+* `/api/series` reports a rate for monotonic sums and histograms.
+* Every option reads an `OTELMINI_*` environment variable.
+* Faults take `signal` and `per_signal`.
+* `since` and `until` accept a UTC offset.
+* The SDK checks cover retry after a 503.
+
+Changed
+
+* Ctrl-C and SIGTERM let requests in flight finish, for up to five
+  seconds.
+* `/readyz` answers 503 while an OTLP port is not accepting.
+* A gzip gRPC message over `--max-body-bytes` is refused.
+* The container image is configured through `OTELMINI_BIND` and stops
+  on SIGTERM.
+
+## 0.1.1 - 2026-12-24
+
+Fixed
+
+* Metric series were merged across resources and scopes.
+* `after_seq` with `limit` skipped records.
+* `--max-body-bytes` was not applied to uncompressed gRPC messages.
+* Extreme histogram values from a sender could overflow.
+* The `status` fault answered JSON senders in protobuf.
+* The listener could stay closed after a `refuse` fault.
+
+## 0.1.0 - 2026-12-24
+
+First release.
