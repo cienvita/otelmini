@@ -1673,6 +1673,27 @@ async fn operations_summarise_spans_by_name() {
     };
     post(&r, "/v1/traces", req.encode_to_vec()).await;
 
+    // Durations 10 to 100 ms, median 50: only 100 is twice that.
+    let slow = api(&r, "/api/spans/slow?factor=2").await;
+    assert_eq!(slow["total"], 1);
+    let s = &slow["items"][0];
+    assert_eq!(s["name"], "GET /orders");
+    assert_eq!(s["duration_ms"], 100.0);
+    assert_eq!(s["typical_ms"], 50.0);
+    assert_eq!(s["ratio"], 2.0);
+    assert_eq!(s["of"], 10);
+    assert_eq!(s["trace_id"], "0a".repeat(16));
+    // Nothing is three times the median, and one span is not enough
+    // to say what is usual for GET /health.
+    assert_eq!(api(&r, "/api/spans/slow").await["total"], 0);
+    assert_eq!(api(&r, "/api/spans/slow?factor=1.5").await["total"], 3);
+    let bad = client()
+        .get(format!("http://{}/api/spans/slow?factor=1", r.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
     let ops = api(&r, "/api/operations").await;
     assert_eq!(ops["total"], 2);
     assert_eq!(ops["items"][0]["name"], "GET /health");

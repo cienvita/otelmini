@@ -52,6 +52,7 @@ Add `--jsonl-dir <dir>` to also get `logs.jsonl`, `spans.jsonl`,
     curl 'localhost:4319/api/traces?service=api&status=error'
     curl 'localhost:4319/api/traces/<trace_id>?format=text'
     curl 'localhost:4319/api/operations?service=api&sort=duration'
+    curl 'localhost:4319/api/spans/slow?service=api'
     curl 'localhost:4319/api/metrics?service=api'
     curl 'localhost:4319/api/metrics/values?service=api&format=text'
     curl 'localhost:4319/api/series?name=http.server.duration&quantile=0.95'

@@ -28,6 +28,7 @@ Added
 * `/api/exceptions`: exceptions grouped by type and message.
 * `/api/attributes`: attribute keys with their common values.
 * Faults can be limited to one service with `service`.
+* `/api/spans/slow`: spans far above the median of their operation.
 
 Changed
 

@@ -39,6 +39,7 @@ pub struct Params {
     pub max: Option<usize>,
     pub value_min: Option<f64>,
     pub value_max: Option<f64>,
+    pub factor: Option<f64>,
 }
 
 /// One `attr` or `resource` condition.
@@ -220,6 +221,7 @@ impl Params {
                 "max" => p.max = Some(number(&k, &v)?),
                 "value_min" => p.value_min = Some(number(&k, &v)?),
                 "value_max" => p.value_max = Some(number(&k, &v)?),
+                "factor" => p.factor = Some(number(&k, &v)?),
                 "format" => match v.as_str() {
                     "text" => p.text = true,
                     "json" => p.text = false,
@@ -1437,6 +1439,60 @@ pub fn exceptions(spans: &[Arc<SpanEntry>], logs: &[Arc<LogEntry>]) -> Vec<Json>
         .collect();
     out.sort_by_key(|g| std::cmp::Reverse((g.0, g.1)));
     out.into_iter().map(|(_, _, j)| j).collect()
+}
+
+/// Fewest spans an operation needs before one of them can be called
+/// slow for it.
+const MIN_SPANS_FOR_TYPICAL: usize = 5;
+
+/// Spans that took at least `factor` times the median of their
+/// operation (service, name and kind), slowest relative to it first.
+pub fn slow_spans(spans: &[Arc<SpanEntry>], factor: f64) -> Vec<Json> {
+    let mut groups: BTreeMap<(&str, &str, &str), Vec<&SpanEntry>> = BTreeMap::new();
+    for s in spans {
+        groups
+            .entry((&s.resource.service, &s.name, s.kind))
+            .or_default()
+            .push(s);
+    }
+    let mut out: Vec<(f64, Json)> = Vec::new();
+    for ((service, name, kind), spans) in groups {
+        if spans.len() < MIN_SPANS_FOR_TYPICAL {
+            continue;
+        }
+        let ms = |s: &SpanEntry| duration_ms(s.start_ns, s.end_ns);
+        let mut all: Vec<f64> = spans.iter().map(|s| ms(s)).collect();
+        all.sort_by(f64::total_cmp);
+        let typical = nearest_rank(&all, 0.5);
+        if typical <= 0.0 {
+            continue;
+        }
+        for s in &spans {
+            let took = ms(s);
+            let ratio = took / typical;
+            if ratio < factor {
+                continue;
+            }
+            out.push((
+                ratio,
+                json!({
+                    "service": service,
+                    "name": name,
+                    "kind": kind,
+                    "trace_id": s.trace_id,
+                    "span_id": s.span_id,
+                    "start": time_json(s.start_ns),
+                    "status": s.status.as_str(),
+                    "duration_ms": took,
+                    "typical_ms": typical,
+                    "ratio": (ratio * 10.0).round() / 10.0,
+                    "of": spans.len(),
+                }),
+            ));
+        }
+    }
+    out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.into_iter().map(|(_, j)| j).collect()
 }
 
 /// A JSON value as it reads in a line of text: strings without quotes,

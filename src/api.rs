@@ -219,6 +219,22 @@ async fn traces(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
 }
 
+/// Spans far above the usual duration of their operation.
+async fn slow_spans(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
+    let p = match parse(pairs, &with(SPAN_PARAMS, &["limit", "factor"])) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let factor = p.factor.unwrap_or(3.0);
+    if !factor.is_finite() || factor <= 1.0 {
+        return error(StatusCode::BAD_REQUEST, "factor must be above 1");
+    }
+    let mut items = query::slow_spans(&app.store.spans(|s| p.span(s)), factor);
+    let total = items.len();
+    items.truncate(p.limit.unwrap_or(DEFAULT_LIMIT));
+    Json(json!({ "total": total, "returned": items.len(), "items": items })).into_response()
+}
+
 /// Attribute keys and their common values for one signal.
 async fn attributes(State(app): State<Arc<App>>, Query(pairs): Pairs) -> Response {
     let signal = pairs
@@ -483,6 +499,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/operations", get(operations))
         .route("/api/graph", get(graph))
         .route("/api/diff", get(diff))
+        .route("/api/spans/slow", get(slow_spans))
         .route("/api/attributes", get(attributes))
         .route("/api/exceptions", get(exceptions))
         .route("/api/metrics", get(metrics))

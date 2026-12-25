@@ -80,6 +80,7 @@ take is a 400, so a misspelled filter cannot match everything.
 | `/api/traces` | One summary per trace, newest first: root, services, span count, duration, status |
 | `/api/traces/{trace_id}` | The summary of one trace, its spans as a tree and as a flat list, and its logs |
 | `/api/operations` | Per service, span name and kind: count, errors, error rate and duration quantiles |
+| `/api/spans/slow` | Spans that took several times the median of their operation |
 | `/api/diff` | What is new since a sequence number |
 | `/api/exceptions` | Exceptions grouped by service, type and message |
 | `/api/attributes` | Attribute keys of one signal with their common values |
@@ -196,6 +197,13 @@ It returns the `records` counted since, then what was not there before:
 id each, `new_metrics`, `new_services`, and `quiet_services`, which sent
 before and have not since. It takes `service` and a `limit` per list
 (default 20), and returns `last_seq` for the next comparison.
+
+`/api/spans/slow` takes the span filters and returns the spans that took
+at least `factor` times (default 3) the median duration of their
+operation, which is the spans sharing their service, name and kind. Each
+has its `duration_ms`, the `typical_ms` it is compared with, the `ratio`
+and a trace id, highest ratio first. An operation with fewer than 5
+spans is left out.
 
 `/api/exceptions` collects `exception` span events and log records with
 an `exception.type` attribute, and groups them by service, type and
