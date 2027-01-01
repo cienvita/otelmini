@@ -4,6 +4,10 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.96+](https://img.shields.io/badge/rust-1.96%2B-orange.svg)](Cargo.toml)
 
+> **Experimental.** This project is an experiment. Do not rely on it in
+> production or for any other work that matters: it may have serious bugs
+> and can change in incompatible ways at any time.
+
 An OTLP collector for development and test environments. It accepts logs,
 metrics and traces over OTLP/HTTP and OTLP/gRPC, keeps them in memory, and
 answers questions about them over a JSON API. It has no TLS, no
